@@ -1,0 +1,2861 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Shadow Bat: Night Flight v0.9.2 — Audio Identity</title>
+  <style>
+    *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+
+    body {
+      background: #02020a;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      min-height: 100vh;
+      overflow: hidden;
+      font-family: 'Courier New', Courier, monospace;
+      user-select: none;
+    }
+
+    #gameContainer {
+      position: relative;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+    }
+
+    canvas {
+      display: block;
+      border: 1px solid #1c1040;
+      box-shadow:
+        0 0 0 1px #0a0520,
+        0 0 40px rgba(60,20,140,0.50),
+        0 0 90px rgba(40,10,100,0.25);
+      touch-action: none;
+    }
+
+    /* Full-canvas fade layer — driven by JS opacity only */
+    #fadeOverlay {
+      position: absolute;
+      inset: 0;
+      background: #01010c;
+      pointer-events: none;
+      opacity: 0;
+      z-index: 100;
+    }
+  </style>
+</head>
+<body>
+<div id="gameContainer">
+  <canvas id="gameCanvas"></canvas>
+  <div id="fadeOverlay"></div>
+</div>
+
+<script>
+"use strict";
+
+/* ═══════════════════════════════════════════════════════════════
+   FINITE STATE MACHINE — v0.6.0
+   States: MENU · COUNTDOWN · PLAYING · GAME_OVER · SETTINGS · HIGH_SCORE
+   ═══════════════════════════════════════════════════════════════ */
+const STATE = {
+  SPLASH:       'SPLASH',
+  MENU:         'MENU',
+  COUNTDOWN:    'COUNTDOWN',
+  PLAYING:      'PLAYING',
+  GAME_OVER:    'GAME_OVER',
+  SETTINGS:     'SETTINGS',
+  HIGH_SCORE:   'HIGH_SCORE',
+  ACHIEVEMENTS: 'ACHIEVEMENTS',  /* v0.8.7 */
+};
+
+/* ═══════════════════════════════════════════════════════════════
+   HAPTIC MANAGER  — v0.9.1
+   Centralised vibration helper. All calls go through playHaptic().
+   Safe no-op on desktop / browsers without Vibration API.
+   ═══════════════════════════════════════════════════════════════ */
+const HAPTIC_MS = {
+  button:      20,   /* menu buttons (Play, Settings, High Score, Achievements) */
+  back:        15,   /* Back button */
+  restart:     25,   /* Restart button */
+  achievement: 35,   /* achievement unlock */
+  gameover:    50,   /* game over */
+};
+let hapticEnabled = true;
+function playHaptic(type){
+  if(!hapticEnabled) return;
+  try{ if(navigator.vibrate) navigator.vibrate(HAPTIC_MS[type]||20); }catch(e){}
+}
+
+/* ═══════════════════════════════════════════════════════════════
+   CONFIG  — Physics LOCKED identical to v0.1.1
+   ═══════════════════════════════════════════════════════════════ */
+const CFG = {
+  gravity:          0.38,
+  flapStrength:    -7.2,
+  obstacleSpeed:    3.0,
+  obstacleInterval: 90,
+  gapMin:           130,
+  gapMax:           180,
+  groundHeight:     52,
+  playerX:          110,
+  playerRadius:     18,
+  hitboxShrink:     4,
+  obstacleWidth:    54,
+  starCount:        90,
+  bonusStarCount:   40,   /* v0.8.5 — Dynamic Night, score-unlocked bonus stars */
+  cloudCount:       5,
+  fogBandCount:     4,
+};
+
+/* ═══════════════════════════════════════════════════════════════
+   RANK SYSTEM  — v0.8.2
+   ═══════════════════════════════════════════════════════════════ */
+const RANKS = [
+  { min:100, label:'Guardian of Gotham' },
+  { min: 75, label:'Eternal Shadow'     },
+  { min: 50, label:'Legend of the Night'},
+  { min: 40, label:'Phantom Wing'       },
+  { min: 30, label:'Dark Guardian'      },
+  { min: 20, label:'Shadow Hunter'      },
+  { min: 10, label:'Night Scout'        },
+  { min:  0, label:'Rookie Bat'         },
+];
+function getRank(score){
+  for(const r of RANKS) if(score>=r.min) return r.label;
+  return RANKS[RANKS.length-1].label;
+}
+
+/* ═══════════════════════════════════════════════════════════════
+   ACHIEVEMENT SYSTEM  — v0.8.7
+   5 achievements, persisted in localStorage.
+   Unlock popup: slide-in banner top-right, ~3s duration.
+   No gameplay impact.
+   ═══════════════════════════════════════════════════════════════ */
+const ACHIEVEMENTS_DEF = [
+  { id:'first_flight',   icon:'🦇', label:'First Flight',        desc:'Play for the first time',   cond:'play'   },
+  { id:'rising_bat',     icon:'⭐', label:'Rising Bat',           desc:'Reach a score of 10',       cond:'score', val:10  },
+  { id:'night_hunter',   icon:'🌙', label:'Night Hunter',         desc:'Reach a score of 25',       cond:'score', val:25  },
+  { id:'shadow_master',  icon:'💎', label:'Shadow Master',        desc:'Reach a score of 50',       cond:'score', val:50  },
+  { id:'legend_night',   icon:'👑', label:'Legend of the Night',  desc:'Reach a score of 100',      cond:'score', val:100 },
+];
+
+class AchievementManager {
+  constructor(){
+    this._unlocked = this._load();
+    /* Popup queue: each item = {id, icon, label, t:0} */
+    this._queue  = [];
+    this._popup  = null; /* currently animating popup */
+    this.onUnlock = null; /* v0.9.2 — optional callback(id) set by Game for audio */
+  }
+
+  /* ── Persistence ─────────────────────────────────────────── */
+  _load(){
+    try{
+      const raw = localStorage.getItem('shadowbat_achievements');
+      return raw ? JSON.parse(raw) : {};
+    }catch{ return {}; }
+  }
+  _save(){
+    try{ localStorage.setItem('shadowbat_achievements', JSON.stringify(this._unlocked)); }catch{}
+  }
+
+  isUnlocked(id){ return !!this._unlocked[id]; }
+
+  /* ── Check & unlock ─────────────────────────────────────── */
+  checkPlay(){
+    this._tryUnlock('first_flight');
+  }
+  checkScore(score){
+    for(const def of ACHIEVEMENTS_DEF){
+      if(def.cond==='score' && score>=def.val) this._tryUnlock(def.id);
+    }
+  }
+
+  _tryUnlock(id){
+    if(this._unlocked[id]) return; /* already unlocked — no duplicate */
+    this._unlocked[id] = Date.now();
+    this._save();
+    const def = ACHIEVEMENTS_DEF.find(d=>d.id===id);
+    if(def){ this._queue.push({ id, icon:def.icon, label:def.label, t:0 }); playHaptic('achievement'); /* v0.9.1 */
+             if(this.onUnlock) try{ this.onUnlock(id); }catch(e){} /* v0.9.2 */ }
+  }
+
+  /* ── Popup animation (call every frame) ─────────────────── */
+  /* Phases (frames @60fps):
+       slideIn  0..18  → x: off-screen → rest
+       hold    18..198  (3s total display)
+       slideOut198..216 → x: rest → off-screen
+     After 216 frames popup is done. */
+  updatePopup(){
+    if(!this._popup && this._queue.length){
+      this._popup = this._queue.shift();
+      this._popup.t = 0;
+    }
+    if(this._popup){
+      this._popup.t++;
+      if(this._popup.t > 216) this._popup = null; /* done */
+    }
+  }
+
+  drawPopup(ctx, W){
+    if(!this._popup) return;
+    const p  = this._popup;
+    const t  = p.t;
+
+    /* Layout */
+    const panW = Math.floor(W * 0.54);
+    const panH = Math.floor(Math.max(44, W * 0.13));
+    const pad  = 10;
+    const restX = W - panW - 8;  /* resting x when fully visible */
+    const hideX = W + 4;          /* x when hidden off-screen right */
+
+    let x, alpha;
+    if(t <= 18){
+      /* slide in */
+      const prog = t / 18;
+      const ease = 1 - Math.pow(1 - prog, 3);
+      x = hideX + (restX - hideX) * ease;
+      alpha = prog;
+    } else if(t <= 198){
+      x = restX;
+      alpha = 1;
+    } else {
+      /* slide out */
+      const prog = (t - 198) / 18;
+      const ease = prog * prog;
+      x = restX + (hideX - restX) * ease;
+      alpha = 1 - prog;
+    }
+
+    const y = 60; /* below HUD score */
+
+    ctx.save();
+    ctx.globalAlpha = Math.max(0, Math.min(1, alpha));
+
+    /* Panel background */
+    ctx.fillStyle = 'rgba(1,1,18,0.92)';
+    ctx.strokeStyle = 'rgba(200,170,255,0.45)';
+    ctx.lineWidth = 1.2;
+    ctx.shadowColor = 'rgba(160,90,255,0.50)';
+    ctx.shadowBlur = 14;
+    ctx.beginPath();
+    ctx.rect(x, y, panW, panH);
+    ctx.fill();
+    ctx.shadowBlur = 0;
+    ctx.stroke();
+
+    /* Trophy icon left */
+    const iconSz = Math.max(14, Math.floor(panH * 0.46));
+    ctx.font = `${iconSz}px serif`;
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'middle';
+    ctx.shadowColor = 'rgba(220,180,255,0.7)'; ctx.shadowBlur = 8;
+    ctx.fillStyle = 'rgba(255,255,255,0.95)';
+    ctx.fillText('🏆', x + pad, y + panH * 0.38);
+    ctx.shadowBlur = 0;
+
+    /* Achievement icon */
+    ctx.font = `${Math.max(12, Math.floor(panH * 0.38))}px serif`;
+    ctx.fillText(p.icon, x + pad + iconSz + 4, y + panH * 0.38);
+
+    /* "Achievement Unlocked!" label */
+    const smallSz = Math.max(7, Math.floor(panH * 0.22));
+    ctx.font = `${smallSz}px 'Courier New',monospace`;
+    ctx.fillStyle = 'rgba(200,170,255,0.80)';
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'top';
+    ctx.fillText('Achievement Unlocked!', x + pad + iconSz * 2 + 10, y + Math.floor(panH * 0.14));
+
+    /* Achievement name */
+    const nameSz = Math.max(9, Math.floor(panH * 0.30));
+    ctx.font = `bold ${nameSz}px 'Courier New',monospace`;
+    ctx.fillStyle = '#ffffff';
+    ctx.shadowColor = 'rgba(200,160,255,0.6)'; ctx.shadowBlur = 8;
+    ctx.fillText(p.label, x + pad + iconSz * 2 + 10, y + Math.floor(panH * 0.14) + smallSz + 3);
+    ctx.shadowBlur = 0;
+
+    ctx.restore();
+  }
+
+  /* ── All achievements list (for Achievements screen) ─────── */
+  getAll(){
+    return ACHIEVEMENTS_DEF.map(def => ({
+      ...def,
+      unlocked: !!this._unlocked[def.id],
+      unlockedAt: this._unlocked[def.id] || null,
+    }));
+  }
+}
+
+/* ═══════════════════════════════════════════════════════════════
+   CAMERA SHAKE  (v0.5, unchanged)
+   ═══════════════════════════════════════════════════════════════ */
+class CameraShake {
+  constructor() { this._trauma=0; this._dx=0; this._dy=0; this._phase=Math.random()*Math.PI*2; }
+  shake(a){ this._trauma=Math.min(1,this._trauma+a); }
+  update(){
+    if(this._trauma<=0.001){ this._trauma=0; return {dx:0,dy:0}; }
+    const m=this._trauma*this._trauma;
+    this._phase+=0.42;
+    this._dx=Math.sin(this._phase*1.7)*m*5.0;
+    this._dy=Math.cos(this._phase*2.3)*m*3.5;
+    this._trauma=Math.max(0,this._trauma-0.055);
+    return {dx:this._dx,dy:this._dy};
+  }
+  reset(){ this._trauma=0; this._dx=0; this._dy=0; }
+}
+
+/* ═══════════════════════════════════════════════════════════════
+   STAR FIELD (v0.5 base unchanged; v0.8.5 adds score-based bonus stars)
+   ═══════════════════════════════════════════════════════════════ */
+class StarField {
+  constructor(W,H){
+    const skyH=H-CFG.groundHeight;
+    this.stars=Array.from({length:CFG.starCount},()=>{
+      const tier=Math.random();
+      const r=tier<0.55?Math.random()*0.6+0.2:tier<0.85?Math.random()*0.7+0.8:Math.random()*0.8+1.5;
+      return{x:Math.random()*W,y:Math.random()*skyH*0.88,r,
+             base:Math.random()*0.50+0.15,phase:Math.random()*Math.PI*2,
+             spd:r>1.5?Math.random()*0.045+0.012:Math.random()*0.022+0.003,
+             pauseTimer:Math.floor(Math.random()*280),
+             pauseLen:Math.floor(Math.random()*40+10),paused:false};
+    });
+    /* v0.8.5 — Dynamic Night: pre-generated bonus stars, created once,
+       invisible until score unlocks them (fade in). No new objects
+       are ever created during gameplay — fully pre-allocated here. */
+    this.bonusStars=Array.from({length:CFG.bonusStarCount||40},()=>{
+      const tier=Math.random();
+      const r=tier<0.55?Math.random()*0.6+0.2:tier<0.85?Math.random()*0.7+0.8:Math.random()*0.8+1.5;
+      return{x:Math.random()*W,y:Math.random()*skyH*0.88,r,
+             base:Math.random()*0.50+0.15,phase:Math.random()*Math.PI*2,
+             spd:r>1.5?Math.random()*0.045+0.012:Math.random()*0.022+0.003,
+             pauseTimer:Math.floor(Math.random()*280),
+             pauseLen:Math.floor(Math.random()*40+10),paused:false,
+             unlockAt:Math.random()}; /* 0..1 — fraction of way through unlock curve */
+    });
+  }
+  /* v0.8.5 — score 0..100+ maps to a 0..1 reveal fraction (slow ramp) */
+  _revealFraction(score){
+    return Math.max(0,Math.min(1,score/100));
+  }
+  draw(ctx,score=0){
+    ctx.save();
+    for(const s of this.stars){
+      s.pauseTimer--;
+      if(s.pauseTimer<=0){ s.paused=!s.paused; s.pauseTimer=s.paused?s.pauseLen:Math.floor(Math.random()*260+60); }
+      if(!s.paused) s.phase+=s.spd;
+      const amp=s.r>1.5?0.55:0.35;
+      const a=Math.max(0.04,s.base*(1-amp+amp*Math.sin(s.phase)));
+      const fa=s.paused?a*0.30:a;
+      ctx.fillStyle=s.r>1.5?`rgba(240,235,255,${fa.toFixed(3)})`:`rgba(220,215,255,${fa.toFixed(3)})`;
+      ctx.beginPath(); ctx.arc(s.x,s.y,s.r,0,Math.PI*2); ctx.fill();
+      if(s.r>1.5&&fa>0.35){
+        ctx.strokeStyle=`rgba(255,250,255,${(fa*0.30).toFixed(3)})`; ctx.lineWidth=0.5;
+        ctx.beginPath();
+        ctx.moveTo(s.x-s.r*2.2,s.y); ctx.lineTo(s.x+s.r*2.2,s.y);
+        ctx.moveTo(s.x,s.y-s.r*2.2); ctx.lineTo(s.x,s.y+s.r*2.2);
+        ctx.stroke();
+      }
+    }
+    /* v0.8.5 — bonus stars fade in gradually as score rises */
+    const reveal=this._revealFraction(score);
+    if(reveal>0){
+      for(const s of this.bonusStars){
+        const unlock=Math.max(0,Math.min(1,(reveal-s.unlockAt*0.85)/0.15));
+        if(unlock<=0) continue;
+        s.pauseTimer--;
+        if(s.pauseTimer<=0){ s.paused=!s.paused; s.pauseTimer=s.paused?s.pauseLen:Math.floor(Math.random()*260+60); }
+        if(!s.paused) s.phase+=s.spd;
+        const amp=s.r>1.5?0.55:0.35;
+        const a=Math.max(0.04,s.base*(1-amp+amp*Math.sin(s.phase)));
+        const fa=(s.paused?a*0.30:a)*unlock;
+        ctx.fillStyle=s.r>1.5?`rgba(240,235,255,${fa.toFixed(3)})`:`rgba(220,215,255,${fa.toFixed(3)})`;
+        ctx.beginPath(); ctx.arc(s.x,s.y,s.r,0,Math.PI*2); ctx.fill();
+      }
+    }
+    ctx.restore();
+  }
+}
+
+/* ═══════════════════════════════════════════════════════════════
+   CLOUD LAYER (v0.3, unchanged)
+   ═══════════════════════════════════════════════════════════════ */
+class CloudLayer {
+  constructor(W,H){ this.W=W; this.H=H;
+    const skyH=H-CFG.groundHeight;
+    this.clouds=Array.from({length:CFG.cloudCount},(_,i)=>
+      this._make((W/CFG.cloudCount)*i+Math.random()*(W/CFG.cloudCount),skyH,true));
+  }
+  _make(x,skyH,initial=false){
+    const w=80+Math.random()*120, h=12+Math.random()*20;
+    const y=skyH*(0.08+Math.random()*0.30);
+    return{x:initial?x:this.W+w/2,y,w,h,spd:0.18+Math.random()*0.22,a:0.045+Math.random()*0.055};
+  }
+  update(){
+    const skyH=this.H-CFG.groundHeight;
+    for(const c of this.clouds){ c.x-=c.spd; if(c.x+c.w/2<0) Object.assign(c,this._make(this.W,skyH)); }
+  }
+  draw(ctx){
+    ctx.save();
+    for(const c of this.clouds){
+      const g=ctx.createRadialGradient(c.x,c.y,0,c.x,c.y,c.w*0.52);
+      g.addColorStop(0,`rgba(80,85,110,${c.a})`); g.addColorStop(0.5,`rgba(55,58,80,${(c.a*0.6).toFixed(3)})`); g.addColorStop(1,'rgba(30,30,50,0)');
+      ctx.fillStyle=g; ctx.beginPath(); ctx.ellipse(c.x,c.y,c.w*0.52,c.h*0.52,0,0,Math.PI*2); ctx.fill();
+      const g2=ctx.createRadialGradient(c.x+c.w*0.22,c.y-c.h*0.18,0,c.x+c.w*0.22,c.y-c.h*0.18,c.w*0.30);
+      g2.addColorStop(0,`rgba(90,93,118,${(c.a*0.75).toFixed(3)})`); g2.addColorStop(1,'rgba(40,40,60,0)');
+      ctx.fillStyle=g2; ctx.beginPath(); ctx.ellipse(c.x+c.w*0.22,c.y-c.h*0.18,c.w*0.30,c.h*0.38,0,0,Math.PI*2); ctx.fill();
+    }
+    ctx.restore();
+  }
+}
+
+/* ═══════════════════════════════════════════════════════════════
+   FOG LAYER  — v0.8.0 "Night Symphony"
+   Thin, low-alpha drifting fog bands confined to the upper sky.
+   Purely decorative: never drawn over the play-lane / obstacles,
+   moves slower than clouds for a distinct parallax depth layer.
+   ═══════════════════════════════════════════════════════════════ */
+class FogLayer {
+  constructor(W,H){
+    this.W=W; this.H=H;
+    const skyH=H-CFG.groundHeight;
+    this.bands=Array.from({length:CFG.fogBandCount},(_,i)=>
+      this._make((W/CFG.fogBandCount)*i+Math.random()*60, skyH, true));
+  }
+  _make(x,skyH,initial=false){
+    const w=220+Math.random()*180, h=26+Math.random()*22;
+    /* Keep fog high in the sky — never near the obstacle/gap band */
+    const y=skyH*(0.04+Math.random()*0.16);
+    return{
+      x:initial?x:this.W+w/2, y,w,h,
+      spd:0.05+Math.random()*0.05,           /* slower than clouds → parallax */
+      a:0.020+Math.random()*0.022,           /* very low opacity */
+      drift:Math.random()*Math.PI*2,
+    };
+  }
+  update(){
+    const skyH=this.H-CFG.groundHeight;
+    for(const f of this.bands){
+      f.x-=f.spd;
+      f.drift+=0.0035;
+      if(f.x+f.w/2<0) Object.assign(f,this._make(this.W,skyH));
+    }
+  }
+  /* v0.8.5 — Dynamic Night: intensity multiplier scales fog opacity
+     with score. Default 1 keeps exact v0.8.4 visual when unused. */
+  draw(ctx,intensity=1){
+    ctx.save();
+    for(const f of this.bands){
+      const bob=Math.sin(f.drift)*3;
+      const fa=Math.min(1,f.a*intensity);
+      const g=ctx.createRadialGradient(f.x,f.y+bob,0,f.x,f.y+bob,f.w*0.5);
+      g.addColorStop(0,`rgba(180,185,210,${fa.toFixed(3)})`);
+      g.addColorStop(0.6,`rgba(140,145,175,${(fa*0.55).toFixed(3)})`);
+      g.addColorStop(1,'rgba(100,105,140,0)');
+      ctx.fillStyle=g;
+      ctx.beginPath();
+      ctx.ellipse(f.x,f.y+bob,f.w*0.5,f.h*0.5,0,0,Math.PI*2);
+      ctx.fill();
+    }
+    ctx.restore();
+  }
+}
+
+/* ═══════════════════════════════════════════════════════════════
+   PLAYER — Shadow Bat  (v0.5 physics LOCKED, visual unchanged)
+   updateVisualOnly() → MENU / COUNTDOWN / SETTINGS / HIGH_SCORE
+   update()           → PLAYING / GAME_OVER
+   ═══════════════════════════════════════════════════════════════ */
+class Player {
+  constructor(x,canvasH){
+    this.x=x; this.y=canvasH/2; this.vy=0; this.angle=0; this.alive=true; this.r=CFG.playerRadius;
+    this._spread=0.3; this._idlePh=0; this._visualAngle=0;
+    this._flapPulse=0; this._eyeGlow=0; this._capeWave=0;
+    this._deathSpin=0; this._deathSpd=0; this._deathArcVel=0;
+    this._particles=[]; /* v0.8.0 — flap dust, purely cosmetic */
+    this._auraPhase=Math.random()*Math.PI*2; /* v0.8.4 — Bat Aura, purely cosmetic */
+    /* v0.8.6 — Wing Trail: small fixed-size ring buffer of past poses.
+       Pre-allocated once; updated in place each frame, never grows. */
+    this._trail=Array.from({length:10},()=>({x:this.x,y:this.y,angle:0,spread:0.3,alive:false}));
+    this._trailHead=0;
+    this._trailTick=0;
+  }
+  flap(){
+    this.vy=CFG.flapStrength; this._flapPulse=1.0;
+    this._spawnFlapParticles();
+  }
+
+  /* v0.8.0 — lightweight flap particles (max ~7, fast fade) */
+  _spawnFlapParticles(){
+    const n=5+Math.floor(Math.random()*3);
+    for(let i=0;i<n;i++){
+      const side=Math.random()<0.5?-1:1;
+      const ang=Math.PI*0.5+side*(0.35+Math.random()*0.55);
+      const spd=0.6+Math.random()*1.3;
+      this._particles.push({
+        x:side*this.r*1.1, y:this.r*0.35,
+        vx:Math.cos(ang)*spd*side, vy:Math.sin(ang)*spd*0.6+0.4,
+        life:1.0, decay:0.045+Math.random()*0.035,
+        r:0.8+Math.random()*1.4,
+      });
+    }
+    /* Hard cap so particle count never grows unbounded */
+    if(this._particles.length>40) this._particles.splice(0,this._particles.length-40);
+  }
+  _updateParticles(){
+    for(let i=this._particles.length-1;i>=0;i--){
+      const p=this._particles[i];
+      p.x+=p.vx; p.y+=p.vy; p.vy+=0.02; p.life-=p.decay;
+      if(p.life<=0) this._particles.splice(i,1);
+    }
+  }
+  _drawParticles(ctx){
+    if(!this._particles.length) return;
+    ctx.save();
+    for(const p of this._particles){
+      const a=Math.max(0,p.life)*0.45;
+      ctx.shadowColor='rgba(200,190,255,0.5)'; ctx.shadowBlur=4;
+      ctx.fillStyle=`rgba(220,215,255,${a.toFixed(3)})`;
+      ctx.beginPath(); ctx.arc(p.x,p.y,p.r,0,Math.PI*2); ctx.fill();
+    }
+    ctx.shadowBlur=0;
+    ctx.restore();
+  }
+
+  /* Visual-only update — no physics, no gravity, no collision */
+  updateVisualOnly(){
+    this._idlePh+=0.065;
+    this._flapPulse*=0.80;
+    this._eyeGlow+=(this._flapPulse-this._eyeGlow)*0.18;
+    this._capeWave+=0.038;
+    this._spread+=(0.3-this._spread)*0.06;
+    this._visualAngle+=(0-this._visualAngle)*0.05;
+    this._auraPhase+=0.042; /* v0.8.4 — ~1 cycle per ~2.5s @60fps, cosmetic only */
+    this._updateParticles();
+  }
+
+  /* Full physics update — PLAYING / GAME_OVER only */
+  update(){
+    this.vy+=CFG.gravity; this.y+=this.vy;
+    const tgt=Math.max(-0.45,Math.min(1.1,this.vy*0.065));
+    this.angle+=(tgt-this.angle)*0.22;
+    const tgtSpread=this.vy<0?1.0:0.05;
+    this._spread+=(tgtSpread-this._spread)*0.22;
+    this._idlePh+=0.065;
+    if(this.y-this.r<0){this.y=this.r;this.vy=0;}
+    this._visualAngle+=(tgt-this._visualAngle)*0.075;
+    this._flapPulse*=0.80;
+    this._eyeGlow+=(this._flapPulse-this._eyeGlow)*0.18;
+    this._capeWave+=0.038;
+    this._auraPhase+=0.042; /* v0.8.4 — Bat Aura pulse, cosmetic only */
+    if(!this.alive){
+      this._deathSpd=Math.min(this._deathSpd+0.010,0.18);
+      this._deathSpin+=this._deathSpd;
+      this._deathArcVel=Math.min(this._deathArcVel+0.004,0.06);
+      this._visualAngle+=this._deathArcVel;
+    }
+    this._recordTrail(); /* v0.8.6 — Wing Trail, cosmetic only, after physics */
+    this._updateParticles();
+  }
+
+  /* v0.8.6 — Wing Trail: write current pose into the next ring-buffer
+     slot (overwriting old data in place — zero allocation). Sampled
+     every 2 frames to keep the trail short and the cost negligible. */
+  _recordTrail(){
+    this._trailTick++;
+    if(this._trailTick%2!==0) return;
+    const slot=this._trail[this._trailHead];
+    slot.x=this.x; slot.y=this.y; slot.angle=this._visualAngle;
+    slot.spread=this._spread; slot.alive=true;
+    this._trailHead=(this._trailHead+1)%this._trail.length;
+  }
+
+  getBounds(){
+    const s=CFG.hitboxShrink;
+    return{left:this.x-this.r+s,right:this.x+this.r-s,top:this.y-this.r+s,bottom:this.y+this.r-s};
+  }
+
+  /* ═══════════════════════════════════════════════════════════
+     WING TRAIL — v0.8.6
+     Thin, fading silhouette echoes of recent poses. Purely visual:
+     reuses the pre-allocated ring buffer, no per-frame allocation,
+     no particles. "Motion feel": vy<0 (rising) lengthens the visible
+     trail slightly, vy>0 (falling) shortens it slightly.
+     ═══════════════════════════════════════════════════════════ */
+  _drawTrail(ctx){
+    const r=this.r;
+    const motion=Math.max(-1,Math.min(1,-this.vy/8));
+    const maxVisible=Math.round(7+motion*3); /* ~4..10 of the 10 stored slots */
+    ctx.save();
+    let shown=0;
+    for(let i=1;i<=this._trail.length && shown<maxVisible;i++){
+      const idx=(this._trailHead-i+this._trail.length*2)%this._trail.length;
+      const slot=this._trail[idx];
+      if(!slot.alive) continue;
+      shown++;
+      const age=shown/maxVisible;
+      const a=Math.max(0,(1-age)*0.16);
+      if(a<=0.004) continue;
+      const rx=slot.x-this.x, ry=slot.y-this.y;
+      ctx.save();
+      ctx.translate(rx,ry);
+      ctx.rotate(slot.angle);
+      const sp=Math.max(0,Math.min(1,slot.spread));
+      ctx.fillStyle=`rgba(190,170,255,${a.toFixed(3)})`;
+      ctx.beginPath();
+      ctx.ellipse(0,r*0.05,r*(0.55+sp*0.35),r*0.62,0,0,Math.PI*2);
+      ctx.fill();
+      ctx.restore();
+    }
+    ctx.restore();
+  }
+
+  draw(ctx,score=0){
+    ctx.save(); ctx.translate(this.x,this.y);
+    this._drawAura(ctx,score); /* v0.8.4 — Bat Aura, drawn behind everything else */
+    this._drawTrail(ctx); /* v0.8.6 — Wing Trail, drawn behind the bat body */
+    const renderAngle=this.alive?this._visualAngle:this._visualAngle+this._deathSpin;
+    this._drawParticles(ctx);
+    ctx.rotate(renderAngle);
+    const r=this.r;
+    const flapBoost=this._flapPulse*0.28;
+    const spread=Math.max(0,Math.min(1,this._spread+Math.sin(this._idlePh)*0.06+flapBoost));
+    this._wing(ctx,r,spread,-1); this._wing(ctx,r,spread,1);
+    const bg=ctx.createLinearGradient(0,-r*0.20,0,r*0.70);
+    bg.addColorStop(0,'#262630'); bg.addColorStop(0.5,'#1c1c24'); bg.addColorStop(1,'#14141a');
+    ctx.fillStyle=bg; ctx.beginPath(); ctx.ellipse(0,r*0.08,r*0.50,r*0.60,0,0,Math.PI*2); ctx.fill();
+    ctx.strokeStyle='rgba(180,180,210,0.18)'; ctx.lineWidth=0.9; ctx.stroke();
+    ctx.fillStyle='#252535'; ctx.beginPath(); ctx.arc(0,-r*0.52,r*0.38,0,Math.PI*2); ctx.fill();
+    ctx.strokeStyle='rgba(160,160,200,0.13)'; ctx.lineWidth=0.7; ctx.stroke();
+    this._ear(ctx,r,-1); this._ear(ctx,r,1); this._eyes(ctx,r);
+    ctx.restore();
+  }
+
+  /* ═══════════════════════════════════════════════════════════
+     BAT AURA — v0.8.4
+     Purely cosmetic glow behind the character. Scales with score
+     in 5 tiers. Drawn in local (untranslated-rotation) space so
+     it stays centered on the bat without spinning during death.
+     Max 2 radial-gradient layers, no blur filters, no particles.
+     ═══════════════════════════════════════════════════════════ */
+  _getAuraLevel(score){
+    if(score>=75) return 4;
+    if(score>=40) return 3;
+    if(score>=20) return 2;
+    if(score>=10) return 1;
+    return 0;
+  }
+  _drawAura(ctx,score){
+    const r=this.r;
+    const lvl=this._getAuraLevel(score);
+    /* Tier table: [radiusMultiplier, baseAlpha, pulseAmount(0-1 of size), color] */
+    const tiers=[
+      {rm:1.35, a:0.10, pulse:0.03, c:'170,140,255'}, /* 0-9   — sangat tipis */
+      {rm:1.60, a:0.16, pulse:0.04, c:'175,145,255'}, /* 10-19 — sedikit lebih besar/terang */
+      {rm:1.95, a:0.22, pulse:0.04, c:'180,140,255'}, /* 20-39 — radius+glow lebih jelas */
+      {rm:2.30, a:0.30, pulse:0.045,c:'190,130,255'}, /* 40-74 — glow kuat + pulse halus */
+      {rm:2.70, a:0.38, pulse:0.05, c:'200,120,255'}, /* 75+   — terbesar, elegan, pulse lembut */
+    ];
+    const t=tiers[lvl];
+    /* Slow pulse: ~1 cycle / 2-3s, size varies only ~3-5% (per spec) */
+    const pulse=1+Math.sin(this._auraPhase)*t.pulse;
+    const auraR=r*t.rm*pulse;
+
+    ctx.save();
+    /* Layer 1 — soft outer glow */
+    const g1=ctx.createRadialGradient(0,0,0,0,0,auraR);
+    g1.addColorStop(0,   `rgba(${t.c},${(t.a*0.55).toFixed(3)})`);
+    g1.addColorStop(0.55,`rgba(${t.c},${(t.a*0.30).toFixed(3)})`);
+    g1.addColorStop(1,   `rgba(${t.c},0)`);
+    ctx.fillStyle=g1;
+    ctx.beginPath(); ctx.arc(0,0,auraR,0,Math.PI*2); ctx.fill();
+
+    /* Layer 2 — tighter inner core, only from tier 2+ for extra definition */
+    if(lvl>=2){
+      const innerR=auraR*0.55;
+      const g2=ctx.createRadialGradient(0,0,0,0,0,innerR);
+      g2.addColorStop(0,`rgba(${t.c},${(t.a*0.50).toFixed(3)})`);
+      g2.addColorStop(1,`rgba(${t.c},0)`);
+      ctx.fillStyle=g2;
+      ctx.beginPath(); ctx.arc(0,0,innerR,0,Math.PI*2); ctx.fill();
+    }
+    ctx.restore();
+  }
+
+  _wing(ctx,r,spread,side){
+    const ax=side*r*0.30,ay=-r*0.18;
+    const tipX=side*(r*1.65+spread*r*0.28);
+    const tipY=-r*0.05+(1-spread)*r*0.55-spread*r*0.78;
+    const wave=Math.sin(this._capeWave+(side>0?0.8:0))*r*0.06;
+    const trailX=side*r*0.55,trailY=r*0.72+wave;
+    const g=ctx.createLinearGradient(ax,ay,tipX,tipY);
+    g.addColorStop(0,'#1e1e28'); g.addColorStop(0.4,'#28283a'); g.addColorStop(1,'#141418');
+    ctx.fillStyle=g;
+    ctx.beginPath(); ctx.moveTo(ax,ay);
+    ctx.quadraticCurveTo(side*r*(0.9+spread*0.22),-r*0.58*spread,tipX,tipY);
+    ctx.quadraticCurveTo(side*r*1.18,r*0.25,trailX,trailY); ctx.closePath(); ctx.fill();
+    ctx.strokeStyle='rgba(130,130,160,0.20)'; ctx.lineWidth=0.65;
+    ctx.beginPath(); ctx.moveTo(ax,ay); ctx.quadraticCurveTo(side*r*0.85,tipY*0.6,tipX,tipY); ctx.stroke();
+    ctx.beginPath(); ctx.moveTo(ax,ay+r*0.22); ctx.quadraticCurveTo(side*r*0.95,r*0.15,trailX,trailY); ctx.stroke();
+    if(spread>0.5){
+      const hiA=(spread-0.5)*0.18;
+      ctx.strokeStyle=`rgba(200,200,230,${hiA.toFixed(3)})`; ctx.lineWidth=0.8;
+      ctx.beginPath(); ctx.moveTo(ax,ay);
+      ctx.quadraticCurveTo(side*r*(0.9+spread*0.22),-r*0.58*spread,tipX,tipY); ctx.stroke();
+    }
+  }
+  _ear(ctx,r,side){
+    const bx=side*r*0.17,by=-r*0.84;
+    ctx.fillStyle='#1c1c26';
+    ctx.beginPath(); ctx.moveTo(bx-side*r*0.02,by+r*0.14); ctx.lineTo(bx+side*r*0.07,by-r*0.32); ctx.lineTo(bx+side*r*0.25,by+r*0.04); ctx.closePath(); ctx.fill();
+    ctx.strokeStyle='rgba(160,160,200,0.16)'; ctx.lineWidth=0.7; ctx.stroke();
+    ctx.fillStyle='#303044';
+    ctx.beginPath(); ctx.moveTo(bx+side*r*0.02,by+r*0.10); ctx.lineTo(bx+side*r*0.07,by-r*0.22); ctx.lineTo(bx+side*r*0.19,by+r*0.05); ctx.closePath(); ctx.fill();
+  }
+  _eyes(ctx,r){
+    const pulseBlur=4+this._eyeGlow*10;
+    ctx.shadowColor=`rgba(255,255,255,${0.65+this._eyeGlow*0.35})`; ctx.shadowBlur=pulseBlur;
+    ctx.fillStyle=`rgba(255,255,255,${0.88+this._eyeGlow*0.12})`;
+    ctx.beginPath(); ctx.ellipse(-r*0.14,-r*0.55,r*0.115,r*0.078,-0.15,0,Math.PI*2); ctx.fill();
+    ctx.beginPath(); ctx.ellipse(r*0.11,-r*0.55,r*0.115,r*0.078,0.15,0,Math.PI*2); ctx.fill();
+    ctx.shadowBlur=0;
+    ctx.fillStyle='#06060e';
+    ctx.beginPath(); ctx.arc(-r*0.14,-r*0.55,r*0.048,0,Math.PI*2); ctx.fill();
+    ctx.beginPath(); ctx.arc(r*0.11,-r*0.55,r*0.048,0,Math.PI*2); ctx.fill();
+    ctx.fillStyle='rgba(255,255,255,0.70)';
+    ctx.beginPath(); ctx.arc(-r*0.11,-r*0.575,r*0.022,0,Math.PI*2); ctx.fill();
+    ctx.beginPath(); ctx.arc(r*0.135,-r*0.575,r*0.022,0,Math.PI*2); ctx.fill();
+  }
+}
+
+/* ═══════════════════════════════════════════════════════════════
+   OBSTACLE (v0.3, unchanged)
+   ═══════════════════════════════════════════════════════════════ */
+class Obstacle {
+  constructor(x,gapY,gapH,canvasH){
+    this.x=x; this.gapY=gapY; this.gapHeight=gapH; this.canvasH=canvasH;
+    this.width=CFG.obstacleWidth; this.passed=false; this.speed=CFG.obstacleSpeed;
+    this._tint=Math.floor(Math.random()*3);
+    this._winTop=this._genWin(36); this._winBot=this._genWin(36);
+    this._winColT=this._genWinCol(36); this._winColB=this._genWinCol(36);
+  }
+  _genWin(n){return Array.from({length:n},()=>Math.random()>0.40);}
+  _genWinCol(n){return Array.from({length:n},()=>Math.floor(Math.random()*3));}
+  get topBottom(){return this.gapY-this.gapHeight/2;}
+  get botTop(){return this.gapY+this.gapHeight/2;}
+  update(){this.x-=this.speed;}
+  isOffScreen(){return this.x+this.width<0;}
+  getBounds(){
+    const gY=this.canvasH-CFG.groundHeight;
+    return[
+      {left:this.x,right:this.x+this.width,top:0,bottom:this.topBottom},
+      {left:this.x,right:this.x+this.width,top:this.botTop,bottom:gY},
+    ];
+  }
+  draw(ctx){
+    const gY=this.canvasH-CFG.groundHeight,w=this.width;
+    if(this.topBottom>0) this._building(ctx,this.x,0,w,this.topBottom,'top',this._winTop,this._winColT);
+    const bh=gY-this.botTop;
+    if(bh>0) this._building(ctx,this.x,this.botTop,w,bh,'bot',this._winBot,this._winColB);
+  }
+  _building(ctx,x,y,w,h,end,winPat,winCol){
+    if(h<2)return;
+    const tints=[['#111118','#1a1a24','#1e1e2c'],['#131210','#201c18','#241f1a'],['#0e1018','#151824','#181c2e']];
+    const[c0,c1,c2]=tints[this._tint];
+    const fg=ctx.createLinearGradient(x,0,x+w,0);
+    fg.addColorStop(0,c0);fg.addColorStop(0.30,c1);fg.addColorStop(0.70,c2);fg.addColorStop(1,c0);
+    ctx.fillStyle=fg; ctx.fillRect(x,y,w,h);
+    ctx.fillStyle='rgba(200,200,220,0.07)'; ctx.fillRect(x,y,2,h);
+    ctx.fillStyle='rgba(0,0,0,0.30)'; ctx.fillRect(x+w-2,y,2,h);
+    const ey=(end==='top')?y+h-5:y;
+    ctx.fillStyle='#2a2a3a'; ctx.fillRect(x-4,ey,w+8,5);
+    const gl=(end==='top')?ey:ey+4;
+    ctx.fillStyle='rgba(255,255,255,0.28)'; ctx.fillRect(x-4,gl,w+8,1);
+    const WW=7,WH=6,CG=4,RG=8,PX=5,PY=10;
+    const cols=Math.floor((w-PX*2+CG)/(WW+CG));
+    const rows=Math.floor((h-PY*2+RG)/(WH+RG));
+    if(cols<1||rows<1)return;
+    const startX=x+PX,startY=y+PY; let idx=0;
+    for(let row=0;row<rows;row++){
+      const wy=startY+row*(WH+RG);
+      if(wy+WH>y+h-6||wy<y+2)continue;
+      for(let col=0;col<cols;col++){
+        const wx=startX+col*(WW+CG);
+        const lit=winPat[idx%winPat.length],wCol=winCol[idx%winCol.length]; idx++;
+        if(lit){
+          if(wCol===0){ctx.fillStyle='#c8951e';ctx.fillRect(wx,wy,WW,WH);ctx.fillStyle='rgba(255,225,130,0.78)';ctx.fillRect(wx+1,wy+1,WW-2,WH-2);}
+          else if(wCol===1){ctx.fillStyle='#2a4080';ctx.fillRect(wx,wy,WW,WH);ctx.fillStyle='rgba(190,215,255,0.72)';ctx.fillRect(wx+1,wy+1,WW-2,WH-2);}
+          else{ctx.fillStyle='#7a6030';ctx.fillRect(wx,wy,WW,WH);ctx.fillStyle='rgba(240,210,160,0.55)';ctx.fillRect(wx+1,wy+1,WW-2,WH-2);}
+        }else{
+          ctx.fillStyle='rgba(10,10,22,0.85)';ctx.fillRect(wx,wy,WW,WH);
+          ctx.fillStyle='rgba(100,120,180,0.10)';ctx.fillRect(wx,wy,WW,2);
+        }
+      }
+    }
+  }
+}
+
+/* ═══════════════════════════════════════════════════════════════
+   CANVAS BUTTON — lightweight hit-testable button drawn on canvas
+   ═══════════════════════════════════════════════════════════════ */
+class CanvasButton {
+  constructor(label,x,y,w,h){this.label=label;this.x=x;this.y=y;this.w=w;this.h=h;this.hovered=false;}
+  hits(mx,my){return mx>=this.x&&mx<=this.x+this.w&&my>=this.y&&my<=this.y+this.h;}
+  draw(ctx,accent=false){
+    const hov=this.hovered;
+    ctx.save();
+    ctx.fillStyle=hov?'rgba(255,255,255,0.12)':'rgba(255,255,255,0.04)';
+    ctx.strokeStyle=hov?'rgba(255,255,255,0.55)':'rgba(255,255,255,0.22)';
+    ctx.lineWidth=1;
+    ctx.beginPath(); ctx.rect(this.x,this.y,this.w,this.h); ctx.fill(); ctx.stroke();
+    if(accent&&hov){ctx.shadowColor='rgba(180,120,255,0.6)';ctx.shadowBlur=16;}
+    const fs=Math.max(10,Math.floor(this.h*0.40));
+    ctx.font=`${fs}px 'Courier New',monospace`;
+    ctx.fillStyle=hov?'#ffffff':'rgba(255,255,255,0.78)';
+    ctx.textAlign='center'; ctx.textBaseline='middle';
+    ctx.fillText(this.label,this.x+this.w/2,this.y+this.h/2);
+    ctx.shadowBlur=0; ctx.restore();
+  }
+}
+
+/* ═══════════════════════════════════════════════════════════════
+   COUNTDOWN SYSTEM  — v0.6.0
+   Self-contained: drives its own timer, exposes .done flag.
+
+   FIX v0.6.0-final: burst particles now draw independently of
+   the .done flag so they remain visible after GO! completes.
+   ═══════════════════════════════════════════════════════════════ */
+class Countdown {
+  constructor(){ this.reset(); }
+
+  reset(){
+    this._step        = 0;   /* 0=3, 1=2, 2=1, 3=GO!, 4=done */
+    this._t           = 0;   /* frames into current step       */
+    this.done         = false;
+    this._burstPart   = [];
+    this._burstActive = false;
+    this._burstCx     = 0;
+    this._burstCy     = 0;
+    this.onStep       = null; /* optional callback(step) for audio */
+  }
+
+  _label(){ return ['3','2','1','GO!'][this._step]; }
+
+  /* Duration in frames per step (≈0.8 s at 60 fps) */
+  _stepDur(){ return this._step===3 ? 58 : 48; }
+
+  update(){
+    if(this.done && !this._burstActive) return;
+
+    /* Advance burst particles */
+    if(this._burstActive){
+      let alive=false;
+      for(const p of this._burstPart){
+        p.x+=p.vx; p.y+=p.vy; p.life-=p.decay;
+        if(p.life>0) alive=true;
+      }
+      if(!alive) this._burstActive=false;
+    }
+
+    if(this.done) return; /* only tick step timer while not done */
+
+    this._t++;
+    if(this._t>=this._stepDur()){
+      if(this._step===3) this._spawnBurst();
+      this._step++;
+      this._t=0;
+      if(this._step>3){ this.done=true; }
+      else if(this.onStep) this.onStep(this._step); /* audio hook: step 1=2, 2=1, 3=GO! */
+    }
+  }
+
+  /* Trigger audio on very first frame of step 0 (=3) */
+  _fireInitial(){ if(this.onStep) this.onStep(0); }
+
+  _spawnBurst(){
+    this._burstPart=[];
+    this._burstActive=true;
+    const COUNT=28;
+    for(let i=0;i<COUNT;i++){
+      const angle=(i/COUNT)*Math.PI*2+Math.random()*0.3;
+      const spd=1.8+Math.random()*3.2;
+      this._burstPart.push({
+        x:0,y:0,
+        vx:Math.cos(angle)*spd,
+        vy:Math.sin(angle)*spd,
+        life:1.0,
+        decay:0.028+Math.random()*0.022,
+        r:1.2+Math.random()*2.4,
+        hue:Math.random()<0.5?'255,255,255':'200,160,255',
+      });
+    }
+  }
+
+  /* cx/cy are stored each frame so burst knows where to draw */
+  draw(ctx,W,H){
+    const cx=W/2, cy=H/2;
+
+    /* Always draw burst particles even when done==true */
+    if(this._burstActive){
+      ctx.save();
+      for(const p of this._burstPart){
+        if(p.life<=0) continue;
+        ctx.beginPath();
+        ctx.arc(cx+p.x,cy+p.y,p.r,0,Math.PI*2);
+        ctx.fillStyle=`rgba(${p.hue},${p.life.toFixed(3)})`;
+        ctx.fill();
+      }
+      ctx.restore();
+    }
+
+    if(this.done) return; /* no digit to draw after done */
+
+    const dur=this._stepDur();
+    const t=this._t;
+    const prog=t/dur;
+    const isGo=this._step===3;
+
+    /* Phase A (0→0.35): zoom-in + bounce   Phase B (0.55→1): fade out */
+    const phA=Math.min(1,prog/0.35);
+    const phB=Math.max(0,(prog-0.55)/0.45);
+
+    let scale;
+    if(phA<1){
+      const e=1-Math.pow(1-phA,3);
+      const bounce=Math.sin(phA*Math.PI)*0.08;
+      scale=(isGo?2.8:2.4)*(1-e)+1.0*e+bounce;
+    } else {
+      scale=1.0;
+    }
+    const alpha=Math.max(0,1-phB*phB);
+
+    const baseSz=isGo?Math.floor(W*0.28):Math.floor(W*0.24);
+    const fontSize=Math.max(32,baseSz);
+
+    ctx.save();
+    ctx.translate(cx,cy);
+    ctx.scale(scale,scale);
+
+    if(isGo){
+      ctx.shadowColor=`rgba(180,120,255,${(alpha*0.80).toFixed(3)})`;
+      ctx.shadowBlur=40;
+      ctx.shadowOffsetX=0; ctx.shadowOffsetY=0;
+    } else {
+      ctx.shadowColor='rgba(0,0,0,0.55)';
+      ctx.shadowBlur=20;
+      ctx.shadowOffsetX=3; ctx.shadowOffsetY=4;
+    }
+
+    ctx.font=`bold ${fontSize}px 'Courier New',monospace`;
+    ctx.textAlign='center'; ctx.textBaseline='middle';
+    ctx.fillStyle=`rgba(255,255,255,${alpha.toFixed(3)})`;
+    ctx.fillText(this._label(),0,0);
+    ctx.shadowBlur=0; ctx.shadowOffsetX=0; ctx.shadowOffsetY=0;
+    ctx.restore();
+  }
+}
+
+/* ═══════════════════════════════════════════════════════════════
+   FADE HELPER  — drives the CSS #fadeOverlay element
+   ═══════════════════════════════════════════════════════════════ */
+class Fade {
+  constructor(el){
+    this._el=el;
+    this._el.style.transition='none';
+    this._el.style.opacity='0';
+    this._busy=false;
+  }
+  /** Fade out → call midCb → fade in */
+  run(midCb,outMs=420,inMs=320){
+    if(this._busy) return;
+    this._busy=true;
+    const el=this._el;
+    el.style.transition=`opacity ${outMs}ms ease`;
+    el.style.opacity='1';
+    el.style.pointerEvents='all';
+    setTimeout(()=>{
+      midCb();
+      el.style.transition=`opacity ${inMs}ms ease`;
+      el.style.opacity='0';
+      setTimeout(()=>{ el.style.pointerEvents='none'; this._busy=false; },inMs);
+    },outMs);
+  }
+  get busy(){return this._busy;}
+}
+
+/* ═══════════════════════════════════════════════════════════════
+   GAME  — main controller  v0.6.0-final
+   ═══════════════════════════════════════════════════════════════ */
+class Game {
+  constructor(canvas,fadeEl){
+    this.canvas=canvas;
+    this.ctx=canvas.getContext('2d');
+    this._fade=new Fade(fadeEl);
+
+    /* Audio */
+    this.audio=new AudioManager();
+
+    /* Achievements — v0.8.7 */
+    this.achievements=new AchievementManager();
+    /* v0.9.2 — wire achievement unlock audio */
+    this.achievements.onUnlock=()=>{ this.audio.playSynthSFX('achievement'); };
+
+    /* FSM state — v0.8.1 starts at SPLASH */
+    this._state=STATE.SPLASH;
+    this._splash=null; /* created after _buildScene */
+
+    /* Scene objects */
+    this.player=null;
+    this.obstacles=[];
+    this.stars=null;
+    this.clouds=null;
+    this.fog=null; /* v0.8.0 */
+    this.score=0;
+    this.frame=0;
+    this.highScore=this._loadHigh();
+    this.bestRank=this._loadBestRank(); /* v0.8.2 */
+
+    /* Moon */
+    this._moonBaseX=0; this._moonBaseY=0;
+    this._moonX=0; this._moonY=0; this._moonR=0; this._moonPhase=0;
+    this._moonDriftPhase=Math.random()*Math.PI*2; /* v0.8.0 — slow parallax sway */
+    this._moonGlowPhase=Math.random()*Math.PI*2;  /* v0.8.0 — soft pulse */
+
+    /* Skyline */
+    this._skyline=[];
+
+    /* Feel */
+    this._shake=new CameraShake();
+    this._flashAlpha=0;
+    this._scoreScale=1.0;
+    this._deathOverlayAlpha=0;
+    this._sparkles=[]; /* v0.8.0 — score sparkle particles (HUD-anchored, unchanged) */
+    this._menuTime=0;  /* v0.8.0 — drives title bob */
+    this._banner=null; /* v0.8.3 — milestone banner state */
+    this._impactSparks=[]; /* v0.8.6 — Flight Effects: Impact Spark, capped array */
+    this._batSparkles=[];  /* v0.8.6 — Flight Effects: bat-anchored Score Sparkle, capped array */
+    this._currentMusicState='menu'; /* v0.8.1 */
+    this._audioStarted=false; /* v0.8.1 — first user gesture flag */
+    this._sliders={};         /* v0.8.1 — volume sliders for settings */
+    this._lastRank='';        /* v0.9.2 — track rank for rank-up SFX */
+    this._lastHighScore=0;    /* v0.9.2 — track for new-best SFX */
+
+    /* Countdown */
+    this._cd=new Countdown();
+
+    /* Buttons — built after resize */
+    this._btns={};
+
+    /* Input */
+    this._mouse={x:0,y:0};
+    canvas.addEventListener('mousemove',e=>this._onMouseMove(e));
+    canvas.addEventListener('mousedown',e=>{ this._ensureAudio(); this._onPointerDown(e.clientX,e.clientY); });
+    canvas.addEventListener('touchstart',e=>{
+      e.preventDefault();
+      this._ensureAudio();
+      if(e.touches.length){ const t=e.touches[0]; this._onPointerDown(t.clientX,t.clientY); }
+    },{passive:false});
+    canvas.addEventListener('mouseup',  ()=>this._onPointerUp());
+    canvas.addEventListener('touchend', ()=>this._onPointerUp());
+    canvas.addEventListener('touchmove',e=>{
+      e.preventDefault();
+      if(e.touches.length){ const t=e.touches[0]; const{x,y}=this._getCP(t.clientX,t.clientY); this._mouse.x=x; this._mouse.y=y; for(const sl of Object.values(this._sliders)){ if(sl.dragging){sl.setFromX(x);this._applySlider(sl);} } }
+    },{passive:false});
+    canvas.addEventListener('contextmenu',e=>e.preventDefault());
+    window.addEventListener('keydown',e=>{
+      if(e.code==='Space'||e.key===' '){ e.preventDefault(); this._ensureAudio(); this._onSpaceOrTap(); }
+    });
+
+    /* Bootstrap */
+    this._resize();
+    this._buildScene();
+    /* v0.8.1 — build splash AFTER scene so canvas dimensions are set */
+    this._splash=new SplashScreen(this.canvas, this.ctx, ()=>{
+      this._state=STATE.MENU;
+      /* First interaction already happened (click to load), start music */
+      this.audio.playMusic('menu', 1000);
+    });
+    this._loop();
+  }
+
+  /* ─── FSM state change ────────────────────────────────────── */
+  changeGameState(next){
+    this._state=next;
+  }
+
+  /* ─── Resize ──────────────────────────────────────────────── */
+  _resize(){
+    this.canvas.width =Math.min(window.innerWidth -16,480);
+    this.canvas.height=Math.min(window.innerHeight-16,640);
+  }
+
+  /* ─── Scene init ──────────────────────────────────────────── */
+  _buildScene(){
+    const W=this.canvas.width,H=this.canvas.height;
+    this.stars =new StarField(W,H);
+    this.clouds=new CloudLayer(W,H);
+    this.fog   =new FogLayer(W,H); /* v0.8.0 */
+    this._moonBaseX=W*0.74; this._moonBaseY=H*0.11;
+    this._moonX=this._moonBaseX; this._moonY=this._moonBaseY;
+    this._moonR=Math.min(W,H)*0.072;
+    this._skyline=this._makeSkyline(W,H);
+    this._rebuildButtons();
+
+    /* Build a menu-time player so bat is visible on first load */
+    if(!this.player) this.player=new Player(CFG.playerX,H);
+  }
+
+  /* ─── Game reset (called before every COUNTDOWN) ─────────── */
+  resetGame(){
+    const H=this.canvas.height;
+    /* Fresh player — clears all velocity and death state */
+    this.player=new Player(CFG.playerX,H);
+    this.obstacles=[];
+    this.score=0;
+    /* Start frame at 1 so first obstacle spawns after a full interval,
+       not immediately at frame 0 (0 % obstacleInterval === 0 bug) */
+    this.frame=1;
+    this.highScore=this._loadHigh();
+    this.bestRank=this._loadBestRank(); /* v0.8.2 */
+    this._deathOverlayAlpha=0;
+    this._shake.reset();
+    this._flashAlpha=0;
+    this._scoreScale=1.0;
+    this._sparkles=[]; /* v0.8.0 */
+    this._banner=null; /* v0.8.3 */
+    this._impactSparks=[]; /* v0.8.6 */
+    this._batSparkles=[];  /* v0.8.6 */
+  }
+
+  _makeSkyline(W,H){
+    const gY=H-CFG.groundHeight,buildings=[];let bx=0;
+    while(bx<W+40){
+      const bw=14+Math.random()*32,bh=15+Math.random()*(gY*0.30);
+      buildings.push({x:bx,w:bw,h:bh}); bx+=bw+1+Math.random()*8;
+    }
+    return buildings;
+  }
+
+  _rebuildButtons(){
+    const W=this.canvas.width,H=this.canvas.height;
+    const bW=Math.floor(W*0.54),bH=Math.floor(H*0.072);
+    const cx=Math.floor((W-bW)/2);
+    const menuStartY=Math.floor(H*0.50); /* v0.8.7 — shifted up slightly to fit 4 menu buttons */
+    const gap=Math.floor(bH*1.6);
+
+    /* Main menu */
+    this._btns.play         =new CanvasButton('▶  PLAY',           cx,menuStartY,         bW,bH);
+    this._btns.settings     =new CanvasButton('⚙  SETTINGS',       cx,menuStartY+gap,     bW,bH);
+    this._btns.highScore    =new CanvasButton('🏆  HIGH SCORE',     cx,menuStartY+gap*2,   bW,bH);
+    this._btns.achievements =new CanvasButton('🎖  ACHIEVEMENTS',   cx,menuStartY+gap*3,   bW,bH); /* v0.8.7 */
+
+    /* Game Over — two side-by-side buttons */
+    const goW=Math.floor(bW*0.46),goGap=Math.floor(bW*0.08);
+    const goTW=goW*2+goGap,goX=Math.floor((W-goTW)/2),goY=Math.floor(H*0.60);
+    this._btns.restart=new CanvasButton('🔄  RESTART', goX,              goY,goW,bH);
+    this._btns.toMenu =new CanvasButton('🏠  MENU',    goX+goW+goGap,    goY,goW,bH);
+
+    /* Sub-screen back button */
+    const backW=Math.floor(bW*0.55);
+    this._btns.back=new CanvasButton('← BACK',Math.floor((W-backW)/2),Math.floor(H*0.82),backW,bH);
+
+    /* Settings v0.8.1 — ON/OFF toggles + volume sliders */
+    const sndW=Math.floor(bW*0.60);
+    const sCx=Math.floor((W-sndW)/2);
+    /* Section tops — Music block then SFX block */
+    const musicTop=Math.floor(H*0.285);
+    const sfxTop  =Math.floor(H*0.555);
+    const rowH    =bH;
+    const sliderH =Math.floor(bH*0.85);
+
+    this._btns.music=new CanvasButton(
+      this.audio&&this.audio.musicOn?'🎵  MUSIC  ON':'🎵  MUSIC  OFF',
+      sCx,musicTop,sndW,rowH
+    );
+    const sliderW=Math.floor(sndW*0.70);
+    const sliderX=Math.floor((W-sliderW)/2)-16;
+    this._sliders.musicVol=new CanvasSlider(
+      sliderX, musicTop+rowH+Math.floor(rowH*0.65), sliderW, sliderH,
+      this.audio?this.audio.musicVol:0.70
+    );
+
+    this._btns.sound=new CanvasButton(
+      this.audio&&this.audio.soundOn?'🔊  SFX  ON':'🔇  SFX  OFF',
+      sCx,sfxTop,sndW,rowH
+    );
+    this._sliders.sfxVol=new CanvasSlider(
+      sliderX, sfxTop+rowH+Math.floor(rowH*0.65), sliderW, sliderH,
+      this.audio?this.audio.sfxVol:0.90
+    );
+  }
+
+  /* ─── RAF loop ────────────────────────────────────────────── */
+  _loop(){
+    requestAnimationFrame(()=>this._loop());
+    this._updateGame();
+    this._draw();
+  }
+
+  /* ═══════════════════════════════════════════════════════════
+     MASTER UPDATE  — driven entirely by FSM state
+     Moon + clouds always run for ambient life on all screens.
+     ═══════════════════════════════════════════════════════════ */
+  _updateGame(){
+    /* Ambient — always active */
+    this._moonPhase+=0.004;
+    this._moonY=this._moonBaseY+Math.sin(this._moonPhase)*(this.canvas.height*0.018);
+    this._moonDriftPhase+=0.0011; /* v0.8.0 — very slow horizontal parallax sway */
+    this._moonX=this._moonBaseX+Math.sin(this._moonDriftPhase)*(this.canvas.width*0.012);
+    this._moonGlowPhase+=0.014;   /* v0.8.0 — soft glow pulse */
+    this.clouds&&this.clouds.update();
+    this.fog&&this.fog.update(); /* v0.8.0 */
+    this._updateSparkles();      /* v0.8.0 */
+    this._updateBatSparkles();   /* v0.8.6 — Flight Effects */
+    this._updateImpactSparks();  /* v0.8.6 — Flight Effects */
+    this._menuTime+=1;           /* v0.8.0 — drives title bob, always ticks */
+    this.achievements.updatePopup(); /* v0.8.7 — achievement popup animation */
+
+    switch(this._state){
+
+      /* ── SPLASH ────────────────────────────────────────────── */
+      case STATE.SPLASH:
+        this._splash&&this._splash.update();
+        this.player&&this.player.updateVisualOnly();
+        break;
+
+      /* ── MENU / SETTINGS / HIGH_SCORE / ACHIEVEMENTS ─────── */
+      case STATE.MENU:
+      case STATE.SETTINGS:
+      case STATE.HIGH_SCORE:
+      case STATE.ACHIEVEMENTS:
+        /* Only visual idle — gravity/physics/collision OFF */
+        this.player&&this.player.updateVisualOnly();
+        break;
+
+      /* ── COUNTDOWN ─────────────────────────────────────────── */
+      case STATE.COUNTDOWN:
+        /* Physics OFF, collision OFF, obstacles not yet spawned */
+        this.player&&this.player.updateVisualOnly();
+        this._cd.update();
+        /* Transition to PLAYING only after GO! fully completes */
+        if(this._cd.done && !this._cd._burstActive){
+          this.changeGameState(STATE.PLAYING);
+        }
+        break;
+
+      /* ── PLAYING ───────────────────────────────────────────── */
+      case STATE.PLAYING:
+        this._updatePlaying();
+        this._updateBanner(); /* v0.8.3 */
+        break;
+
+      /* ── GAME_OVER ─────────────────────────────────────────── */
+      case STATE.GAME_OVER:
+        /* Player keeps falling/spinning, no obstacles, no score */
+        this.player&&this.player.update();
+        this._deathOverlayAlpha=Math.min(1,this._deathOverlayAlpha+0.018);
+        this._flashAlpha=Math.max(0,this._flashAlpha-0.04);
+        this._shake.update();
+        break;
+    }
+  }
+
+  /* ─── Playing update (physics LOCKED to v0.1.1) ──────────── */
+  _updatePlaying(){
+    this.frame++;
+    const H=this.canvas.height,groundY=H-CFG.groundHeight;
+
+    this.player.update();
+    this._flashAlpha=Math.max(0,this._flashAlpha-0.06);
+    if(this._scoreScale>1.0) this._scoreScale=Math.max(1.0,this._scoreScale-0.025);
+
+    /* Ceiling clamp */
+    if(this.player.y-this.player.r<0){this.player.y=this.player.r;this.player.vy=0;}
+
+    /* Ground collision → game over */
+    if(this.player.y+this.player.r>groundY){
+      this.player.y=groundY-this.player.r;
+      this._gameOver();
+      return;
+    }
+
+    /* Spawn obstacle at regular intervals */
+    if(this.frame%CFG.obstacleInterval===0) this._spawnObstacle();
+
+    /* Update obstacles */
+    for(let i=this.obstacles.length-1;i>=0;i--){
+      const obs=this.obstacles[i];
+      obs.update();
+      if(!obs.passed&&obs.x+obs.width/2<CFG.playerX){
+        obs.passed=true; this.score++; this._scoreScale=1.55;
+        this.audio.playScore();
+        this._spawnScoreSparkles(); /* v0.8.0 */
+        this._spawnBatScoreSparkles(); /* v0.8.6 — Flight Effects: sparkle around the bat */
+        this.achievements.checkScore(this.score); /* v0.8.7 */
+        /* v0.8.3 — trigger milestone banner on every multiple of 10 */
+        if(this.score>0 && this.score%10===0) this._triggerBanner(this.score);
+      }
+      if(obs.isOffScreen()){this.obstacles.splice(i,1);continue;}
+      if(this._collides(this.player,obs)){this._gameOver();return;}
+    }
+  }
+
+  _spawnObstacle(){
+    const H=this.canvas.height,groundY=H-CFG.groundHeight;
+    const gap=CFG.gapMin+Math.random()*(CFG.gapMax-CFG.gapMin);
+    const minCY=gap/2+30,maxCY=groundY-gap/2-20;
+    const gapY=minCY+Math.random()*(maxCY-minCY);
+    this.obstacles.push(new Obstacle(this.canvas.width+CFG.obstacleWidth,gapY,gap,H));
+  }
+
+  _collides(player,obs){
+    const pb=player.getBounds();
+    for(const b of obs.getBounds())
+      if(pb.right>b.left&&pb.left<b.right&&pb.bottom>b.top&&pb.top<b.bottom) return true;
+    return false;
+  }
+
+  /* ─── v0.8.0 — Score sparkle particles (HUD-anchored, cosmetic) ─── */
+  _spawnScoreSparkles(){
+    const W=this.canvas.width;
+    const cx=W/2, cy=24;
+    const n=7;
+    for(let i=0;i<n;i++){
+      const ang=Math.random()*Math.PI*2;
+      const spd=0.6+Math.random()*1.6;
+      this._sparkles.push({
+        x:cx+(Math.random()-0.5)*18, y:cy+(Math.random()-0.5)*10,
+        vx:Math.cos(ang)*spd, vy:Math.sin(ang)*spd-0.3,
+        life:1.0, decay:0.035+Math.random()*0.03,
+        r:0.9+Math.random()*1.6,
+      });
+    }
+    if(this._sparkles.length>60) this._sparkles.splice(0,this._sparkles.length-60);
+  }
+  _updateSparkles(){
+    for(let i=this._sparkles.length-1;i>=0;i--){
+      const s=this._sparkles[i];
+      s.x+=s.vx; s.y+=s.vy; s.life-=s.decay;
+      if(s.life<=0) this._sparkles.splice(i,1);
+    }
+  }
+  _drawSparkles(ctx){
+    if(!this._sparkles.length) return;
+    ctx.save();
+    for(const s of this._sparkles){
+      const a=Math.max(0,s.life);
+      ctx.shadowColor='rgba(255,250,220,0.7)'; ctx.shadowBlur=6;
+      ctx.fillStyle=`rgba(255,250,225,${a.toFixed(3)})`;
+      ctx.beginPath(); ctx.arc(s.x,s.y,s.r,0,Math.PI*2); ctx.fill();
+    }
+    ctx.shadowBlur=0;
+    ctx.restore();
+  }
+
+  /* ═══════════════════════════════════════════════════════
+     FLIGHT EFFECTS — v0.8.6
+     Two small, independently-capped particle arrays. Neither
+     touches _sparkles (HUD score sparkle, unchanged) — both are
+     purely additive and anchored to the bat's world position.
+     ═══════════════════════════════════════════════════════ */
+
+  /* ── Score Sparkle (bat-anchored): 4–6 brief sparkles around the bat ── */
+  _spawnBatScoreSparkles(){
+    const cx=this.player.x, cy=this.player.y;
+    const n=4+Math.floor(Math.random()*3); /* 4..6 */
+    for(let i=0;i<n;i++){
+      const ang=Math.random()*Math.PI*2;
+      const dist=this.player.r*(0.7+Math.random()*0.9);
+      const spd=0.4+Math.random()*1.0;
+      this._batSparkles.push({
+        x:cx+Math.cos(ang)*dist, y:cy+Math.sin(ang)*dist,
+        vx:Math.cos(ang)*spd, vy:Math.sin(ang)*spd-0.2,
+        life:1.0, decay:0.045+Math.random()*0.03,
+        r:0.9+Math.random()*1.5,
+      });
+    }
+    /* Hard cap — short-lived effect, but bounded regardless */
+    if(this._batSparkles.length>30) this._batSparkles.splice(0,this._batSparkles.length-30);
+  }
+  _updateBatSparkles(){
+    for(let i=this._batSparkles.length-1;i>=0;i--){
+      const s=this._batSparkles[i];
+      s.x+=s.vx; s.y+=s.vy; s.life-=s.decay;
+      if(s.life<=0) this._batSparkles.splice(i,1);
+    }
+  }
+  _drawBatSparkles(ctx){
+    if(!this._batSparkles.length) return;
+    ctx.save();
+    for(const s of this._batSparkles){
+      const a=Math.max(0,s.life)*0.85;
+      ctx.shadowColor='rgba(255,250,225,0.6)'; ctx.shadowBlur=5;
+      ctx.fillStyle=`rgba(255,248,220,${a.toFixed(3)})`;
+      ctx.beginPath(); ctx.arc(s.x,s.y,s.r,0,Math.PI*2); ctx.fill();
+    }
+    ctx.shadowBlur=0;
+    ctx.restore();
+  }
+
+  /* ── Impact Spark: brief burst on Game Over (collision/ground), ~0.5s ── */
+  _spawnImpactSpark(){
+    const cx=this.player.x, cy=this.player.y;
+    const n=10;
+    for(let i=0;i<n;i++){
+      const ang=Math.random()*Math.PI*2;
+      const spd=1.4+Math.random()*2.6;
+      this._impactSparks.push({
+        x:cx, y:cy,
+        vx:Math.cos(ang)*spd, vy:Math.sin(ang)*spd,
+        life:1.0, decay:1/30, /* ~30 frames @60fps ≈ 0.5s */
+        r:1.0+Math.random()*1.8,
+      });
+    }
+    /* Bounded even though only spawned once per Game Over */
+    if(this._impactSparks.length>40) this._impactSparks.splice(0,this._impactSparks.length-40);
+  }
+  _updateImpactSparks(){
+    for(let i=this._impactSparks.length-1;i>=0;i--){
+      const s=this._impactSparks[i];
+      s.x+=s.vx; s.y+=s.vy; s.vx*=0.92; s.vy*=0.92; s.life-=s.decay;
+      if(s.life<=0) this._impactSparks.splice(i,1);
+    }
+  }
+  _drawImpactSparks(ctx){
+    if(!this._impactSparks.length) return;
+    ctx.save();
+    for(const s of this._impactSparks){
+      const a=Math.max(0,s.life);
+      ctx.shadowColor='rgba(255,230,180,0.7)'; ctx.shadowBlur=6;
+      ctx.fillStyle=`rgba(255,235,190,${a.toFixed(3)})`;
+      ctx.beginPath(); ctx.arc(s.x,s.y,s.r,0,Math.PI*2); ctx.fill();
+    }
+    ctx.shadowBlur=0;
+    ctx.restore();
+  }
+
+  /* ═══════════════════════════════════════════════════════
+     MILESTONE BANNER  — v0.8.3
+     Emoji map: one icon per rank tier, shown with label.
+     Phases (frames @60fps): fadeIn(18) | hold(60) | fadeOut(30)
+     Total ≈ 108 frames ≈ 1.8 s
+     ═══════════════════════════════════════════════════════ */
+  _triggerBanner(score){
+    const rankLabel=getRank(score);
+    const emojiMap={
+      'Night Scout':        '⭐',
+      'Shadow Hunter':      '🌙',
+      'Dark Guardian':      '⚡',
+      'Phantom Wing':       '👑',
+      'Legend of the Night':'🔥',
+      'Eternal Shadow':     '💎',
+      'Guardian of Gotham': '🦇',
+    };
+    const icon=emojiMap[rankLabel]||'⭐';
+    this._banner={
+      label: rankLabel,
+      icon,
+      phase: 'in',   /* in | hold | out */
+      t: 0,
+      alpha: 0,
+      scale: 0.9,
+    };
+    /* v0.9.2 — magic sparkle on milestone */
+    this.audio.playSynthSFX('sparkle');
+  }
+
+  _updateBanner(){
+    if(!this._banner) return;
+    const b=this._banner;
+    const FIN=18, FHOLD=60, FOUT=30;
+    b.t++;
+    switch(b.phase){
+      case 'in':
+        b.alpha=Math.min(1, b.t/FIN);
+        b.scale=0.9+0.1*(b.t/FIN);
+        if(b.t>=FIN){ b.phase='hold'; b.t=0; }
+        break;
+      case 'hold':
+        b.alpha=1; b.scale=1.0;
+        if(b.t>=FHOLD){ b.phase='out'; b.t=0; }
+        break;
+      case 'out':
+        b.alpha=Math.max(0, 1-b.t/FOUT);
+        if(b.t>=FOUT){ this._banner=null; }
+        break;
+    }
+  }
+
+  _drawBanner(ctx,W,H){
+    if(!this._banner) return;
+    const b=this._banner;
+    if(b.alpha<=0) return;
+    const cx=W/2, cy=Math.floor(H*0.40);
+    ctx.save();
+    ctx.globalAlpha=b.alpha;
+    ctx.translate(cx,cy);
+    ctx.scale(b.scale,b.scale);
+
+    /* Pill background */
+    const pillW=Math.floor(W*0.76), pillH=Math.floor(H*0.082);
+    const pr=pillH/2;
+    ctx.fillStyle='rgba(1,1,18,0.82)';
+    ctx.strokeStyle='rgba(200,170,255,0.38)';
+    ctx.lineWidth=1.2;
+    ctx.shadowColor='rgba(160,90,255,0.55)';
+    ctx.shadowBlur=22;
+    ctx.beginPath();
+    ctx.moveTo(-pillW/2+pr,   -pillH/2);
+    ctx.lineTo( pillW/2-pr,   -pillH/2);
+    ctx.arcTo(  pillW/2,      -pillH/2, pillW/2,      pillH/2, pr);
+    ctx.lineTo( pillW/2-pr,    pillH/2);
+    ctx.arcTo(  pillW/2,       pillH/2,-pillW/2,      pillH/2, pr);
+    ctx.lineTo(-pillW/2+pr,    pillH/2);
+    ctx.arcTo( -pillW/2,       pillH/2,-pillW/2,     -pillH/2, pr);
+    ctx.lineTo(-pillW/2+pr,   -pillH/2);
+    ctx.arcTo( -pillW/2,      -pillH/2, pillW/2,     -pillH/2, pr);
+    ctx.closePath();
+    ctx.fill();
+    ctx.shadowBlur=0;
+    ctx.stroke();
+
+    /* Text: icon + label + icon */
+    const tSz=Math.max(11, Math.floor(W*0.046));
+    const iSz=Math.max(11, Math.floor(W*0.038));
+    ctx.textAlign='center'; ctx.textBaseline='middle';
+    /* Icon left */
+    ctx.font=`${iSz}px serif`;
+    ctx.shadowColor='rgba(220,180,255,0.70)'; ctx.shadowBlur=10;
+    ctx.fillStyle='rgba(255,255,255,0.95)';
+    ctx.fillText(b.icon, -pillW/2+Math.floor(pillW*0.12), 0);
+    /* Label */
+    ctx.font=`bold ${tSz}px 'Courier New',monospace`;
+    ctx.shadowColor='rgba(200,160,255,0.80)'; ctx.shadowBlur=14;
+    ctx.fillStyle='#ffffff';
+    ctx.fillText(b.label, 0, 0);
+    /* Icon right */
+    ctx.font=`${iSz}px serif`;
+    ctx.shadowColor='rgba(220,180,255,0.70)'; ctx.shadowBlur=10;
+    ctx.fillText(b.icon,  pillW/2-Math.floor(pillW*0.12), 0);
+
+    ctx.shadowBlur=0;
+    ctx.restore();
+  }
+
+  _gameOver(){
+    this.changeGameState(STATE.GAME_OVER);
+    this.player.alive=false;
+    /* v0.9.2 — detect new best before updating highScore */
+    const isNewBest=(this.score>this.highScore);
+    if(this.score>this.highScore){ this.highScore=this.score; this._saveHigh(this.highScore); }
+    /* v0.8.2 — update best rank */
+    const currentRank=getRank(this.score);
+    const currentRankIdx=RANKS.findIndex(r=>r.label===currentRank);
+    const bestRankIdx=RANKS.findIndex(r=>r.label===this.bestRank);
+    const isRankUp=(currentRankIdx<bestRankIdx||this.bestRank==='');
+    if(isRankUp){ this.bestRank=currentRank; this._saveBestRank(currentRank); }
+    this.audio.playCrash();
+    this._shake.shake(0.72);
+    this._flashAlpha=0.55;
+    playHaptic('gameover'); /* v0.9.1 */
+    this._spawnImpactSpark(); /* v0.8.6 — Flight Effects: ~0.5s spark burst on Game Over */
+    /* v0.9.2 — stop gameplay ambience immediately */
+    this.audio.setAmbience(null);
+    /* v0.9.2 — game over boom SFX */
+    this.audio.playSynthSFX('gameover_boom');
+    /* v0.9.2 — rank up or new best SFX (delayed slightly after boom) */
+    if(isNewBest)      setTimeout(()=>{ try{ this.audio.playSynthSFX('newbest'); }catch(e){} },600);
+    else if(isRankUp)  setTimeout(()=>{ try{ this.audio.playSynthSFX('rankup');  }catch(e){} },600);
+    /* v0.8.1 — fade gameplay → gameover music */
+    this.audio._fadeOut(this.audio._music['gameplay'], 2000, ()=>{
+      try{ this.audio._music['gameplay'].pause(); this.audio._music['gameplay'].currentTime=0; }catch{}
+      this.audio._currentTrack=null;
+    });
+    /* Start gameover music at lower volume after 1.5s */
+    setTimeout(()=>{
+      if(this._state===STATE.GAME_OVER){
+        const goel=this.audio._music['gameover'];
+        if(goel){ goel.volume=0; try{ goel.currentTime=0; goel.play().catch(()=>{}); }catch{} this.audio._fadeIn(goel,1000); this.audio._currentTrack='gameover'; }
+      }
+    }, 1500);
+    this._currentMusicState='gameover';
+  }
+
+  /* ═══════════════════════════════════════════════════════════
+     STATE TRANSITIONS
+     All transitions guard against double-firing via _fade.busy.
+     ═══════════════════════════════════════════════════════════ */
+
+  /** PLAY or RESTART → fade → reset → COUNTDOWN */
+  _launchCountdown(){
+    if(this._fade.busy) return;
+    this._fade.run(()=>{
+      this._resize();
+      this._buildScene();
+      this.resetGame();
+      this._cd.reset();
+      /* Bind audio to countdown steps: 0=3, 1=2, 2=1, 3=GO! */
+      this._cd.onStep=(step)=>{
+        if(step===3) this.audio.playGo();
+        else         this.audio.playCountdown();
+      };
+      /* Fire the "3" beep on first step immediately */
+      this.audio.playCountdown();
+      this.achievements.checkPlay(); /* v0.8.7 — First Flight */
+      /* v0.8.1 — crossfade to gameplay music */
+      this.audio.crossFade('menu','gameplay',1200);
+      /* v0.9.2 — whoosh on launch + switch to gameplay ambience */
+      this.audio.playSynthSFX('whoosh');
+      this.audio.setAmbience('gameplay');
+      this.changeGameState(STATE.COUNTDOWN);
+    });
+  }
+
+  startGame()   { this._launchCountdown(); }
+  restartGame() { this._launchCountdown(); }
+
+  goToMenu(){
+    if(this._fade.busy) return;
+    this._fade.run(()=>{
+      this._resize();
+      this._buildScene();
+      this.resetGame();
+      /* v0.8.1 — crossfade/fade in menu music */
+      if(this._currentMusicState==='gameover') this.audio.crossFade('gameover','menu',1200);
+      else this.audio.playMusic('menu',1000);
+      this._currentMusicState='menu';
+      /* v0.9.2 — restore menu ambience */
+      this.audio.setAmbience('menu');
+      this.changeGameState(STATE.MENU);
+    });
+  }
+
+  showSettings()      { this.changeGameState(STATE.SETTINGS);      }
+  showHighScore()     { this.changeGameState(STATE.HIGH_SCORE);    }
+  showAchievements()  { this.changeGameState(STATE.ACHIEVEMENTS);  } /* v0.8.7 */
+  backToMenu()        { this.changeGameState(STATE.MENU);          }
+
+  /* ─── v0.8.0 — Audio lifecycle helpers ───────────────────────
+     Kept isolated from FSM/gameplay so audio bugs can never
+     affect physics, collision, or state transitions. ─────────── */
+  _ensureAudio(){
+    if(this._audioStarted) return;
+    this._audioStarted=true;
+    /* v0.8.1: start menu music on first user gesture (if past splash) */
+    if(this._state!==STATE.SPLASH) this.audio.playMusic('menu',1000);
+    /* v0.9.2: start menu ambience on first gesture */
+    if(this._state===STATE.MENU||this._state===STATE.SETTINGS||this._state===STATE.HIGH_SCORE||this._state===STATE.ACHIEVEMENTS)
+      this.audio.setAmbience('menu');
+  }
+  _restartAtmosphere(){
+    /* v0.8.1: handled by audio state transitions — kept for compat */
+    if(!this._audioStarted) return;
+    if(this._state===STATE.PLAYING||this._state===STATE.COUNTDOWN)
+      this.audio.playMusic('gameplay',1000);
+    else if(this._state===STATE.MENU||this._state===STATE.SETTINGS||this._state===STATE.HIGH_SCORE)
+      this.audio.playMusic('menu',1000);
+  }
+
+  /* ═══════════════════════════════════════════════════════════
+     INPUT
+     ═══════════════════════════════════════════════════════════ */
+  _getCP(cx,cy){
+    const r=this.canvas.getBoundingClientRect();
+    return{x:(cx-r.left)*(this.canvas.width/r.width),y:(cy-r.top)*(this.canvas.height/r.height)};
+  }
+  _onMouseMove(e){
+    const{x,y}=this._getCP(e.clientX,e.clientY);
+    this._mouse.x=x; this._mouse.y=y;
+    for(const b of Object.values(this._btns)) b.hovered=b.hits(x,y);
+    /* v0.8.1 — slider hover + drag */
+    for(const sl of Object.values(this._sliders)){
+      sl.hovered=sl.hits(x,y);
+      if(sl.dragging){ sl.setFromX(x); this._applySlider(sl); }
+    }
+  }
+  _onPointerDown(cx,cy){
+    const{x,y}=this._getCP(cx,cy);
+    /* v0.8.1 — initiate slider drag if in settings */
+    if(this._state===STATE.SETTINGS){
+      for(const sl of Object.values(this._sliders)){
+        if(sl.hits(x,y)){ sl.dragging=true; sl.setFromX(x); this._applySlider(sl); return; }
+      }
+    }
+    this._handleClick(x,y);
+  }
+  _onPointerUp(){
+    for(const sl of Object.values(this._sliders)) sl.dragging=false;
+  }
+  _applySlider(sl){
+    if(sl===this._sliders.musicVol) this.audio.setMusicVolume(sl.value);
+    if(sl===this._sliders.sfxVol)   this.audio.setSFXVolume(sl.value);
+  }
+  _onSpaceOrTap(){
+    /* Space/tap fires flap ONLY during PLAYING */
+    if(this._state===STATE.PLAYING){ this.audio.playJump(); this.player.flap(); }
+  }
+  _handleClick(x,y){
+    if(this._fade.busy) return; /* block all clicks during fade */
+    switch(this._state){
+      case STATE.MENU:
+        if(this._btns.play.hits(x,y))           { this.audio.playClick(); playHaptic('button'); this.startGame();         return; }
+        if(this._btns.settings.hits(x,y))       { this.audio.playClick(); playHaptic('button'); this.showSettings();      return; }
+        if(this._btns.highScore.hits(x,y))      { this.audio.playClick(); playHaptic('button'); this.showHighScore();      return; }
+        if(this._btns.achievements.hits(x,y))   { this.audio.playClick(); playHaptic('button'); this.showAchievements();  return; } /* v0.8.7 */
+        break;
+      case STATE.COUNTDOWN:
+        /* All clicks blocked during countdown — cannot be skipped */
+        break;
+      case STATE.PLAYING:
+        this.audio.playJump(); this.player.flap();
+        break;
+      case STATE.GAME_OVER:
+        if(this._btns.restart.hits(x,y)) { this.audio.playClick(); playHaptic('restart'); this.restartGame(); return; }
+        if(this._btns.toMenu.hits(x,y))  { this.audio.playClick(); playHaptic('button');  this.goToMenu();   return; }
+        break;
+      case STATE.SPLASH:
+        /* Clicks during splash are ignored — wait for auto-transition */
+        break;
+      case STATE.SETTINGS:
+      case STATE.HIGH_SCORE:
+      case STATE.ACHIEVEMENTS: /* v0.8.7 */
+        if(this._state===STATE.SETTINGS){
+          if(this._btns.sound&&this._btns.sound.hits(x,y)){
+            this.audio.toggleSound();
+            this.audio.playClick();
+            this._rebuildButtons(); /* refresh labels */
+            return;
+          }
+          if(this._btns.music&&this._btns.music.hits(x,y)){
+            this.audio.toggleMusic();
+            this.audio.playClick();
+            this._rebuildButtons(); /* refresh labels */
+            return;
+          }
+          /* Slider drag start handled by mousedown → _onPointerDown */
+          if(this._sliders.musicVol&&this._sliders.musicVol.hits(x,y)){
+            this._sliders.musicVol.setFromX(x);
+            this.audio.setMusicVolume(this._sliders.musicVol.value);
+            return;
+          }
+          if(this._sliders.sfxVol&&this._sliders.sfxVol.hits(x,y)){
+            this._sliders.sfxVol.setFromX(x);
+            this.audio.setSFXVolume(this._sliders.sfxVol.value);
+            return;
+          }
+        }
+        if(this._btns.back.hits(x,y)) { this.audio.playClick(); playHaptic('back'); this.backToMenu(); return; }
+        break;
+    }
+  }
+
+  /* ═══════════════════════════════════════════════════════════
+     DRAW DISPATCHER
+     ═══════════════════════════════════════════════════════════ */
+  _draw(){
+    const ctx=this.ctx,W=this.canvas.width,H=this.canvas.height;
+    switch(this._state){
+      case STATE.SPLASH:
+        this._splash&&this._splash.draw();
+        break;
+      case STATE.MENU:
+        this.drawBackground(ctx,W,H);
+        this.player&&this.player.draw(ctx);
+        this.drawMenu(ctx,W,H);
+        break;
+      case STATE.COUNTDOWN:
+        this.drawBackground(ctx,W,H);
+        this.player&&this.player.draw(ctx);
+        this.drawCountdown(ctx,W,H);
+        break;
+      case STATE.PLAYING:
+        this.drawGame(ctx,W,H);
+        break;
+      case STATE.GAME_OVER:
+        this.drawGame(ctx,W,H);
+        this.drawGameOver(ctx,W,H);
+        break;
+      case STATE.SETTINGS:
+        this.drawBackground(ctx,W,H);
+        this.player&&this.player.draw(ctx);
+        this.drawSettings(ctx,W,H);
+        break;
+      case STATE.HIGH_SCORE:
+        this.drawBackground(ctx,W,H);
+        this.player&&this.player.draw(ctx);
+        this.drawHighScore(ctx,W,H);
+        break;
+      case STATE.ACHIEVEMENTS:  /* v0.8.7 */
+        this.drawBackground(ctx,W,H);
+        this.player&&this.player.draw(ctx);
+        this.drawAchievements(ctx,W,H);
+        break;
+    }
+  }
+
+  /* ═══════════════════════════════════════════════════════════
+     DYNAMIC NIGHT  — v0.8.5
+     Pure visual layer driven by current score. No new objects are
+     allocated per frame — only numeric factors are computed and
+     passed into the existing draw calls (stars/fog/moon/sky).
+     ═══════════════════════════════════════════════════════════ */
+  _nightFactor(score){
+    /* 0..1 ramp, fully maxed by score 100 — same pacing as bonus stars */
+    return Math.max(0,Math.min(1,score/100));
+  }
+  /* Manual RGB lerp between 3 named sky stages:
+     deep blue (start) → dark purple (mid) → blue-black (end) */
+  _skyStopColor(stopIdx,factor){
+    /* Each stop has [startRGB, midRGB, endRGB] in 0..1 night factor space */
+    const stops=[
+      [[1,1,12],   [10,4,20],  [3,2,10]],   /* 0.00 */
+      [[3,5,26],   [18,6,32],  [6,3,18]],   /* 0.25 */
+      [[6,10,34],  [26,8,42],  [10,5,26]],  /* 0.60 */
+      [[9,15,40],  [34,10,50], [13,7,32]],  /* 0.85 */
+      [[12,16,46], [40,12,58], [16,8,38]],  /* 1.00 */
+    ];
+    const [a,b,c]=stops[stopIdx];
+    /* factor 0..0.5 blends start→mid, 0.5..1 blends mid→end */
+    let r,g,bch;
+    if(factor<=0.5){
+      const t=factor/0.5;
+      r=a[0]+(b[0]-a[0])*t; g=a[1]+(b[1]-a[1])*t; bch=a[2]+(b[2]-a[2])*t;
+    }else{
+      const t=(factor-0.5)/0.5;
+      r=b[0]+(c[0]-b[0])*t; g=b[1]+(c[1]-b[1])*t; bch=b[2]+(c[2]-b[2])*t;
+    }
+    return `rgb(${Math.round(r)},${Math.round(g)},${Math.round(bch)})`;
+  }
+
+  /* ─── drawBackground ──────────────────────────────────────── */
+  drawBackground(ctx,W,H,withObstacles=false,score=0){
+    const night=this._nightFactor(score);
+    const sky=ctx.createLinearGradient(0,0,0,H-CFG.groundHeight);
+    if(night<=0){
+      /* Identical to v0.8.4 when no score yet (menu/countdown/settings/etc) */
+      sky.addColorStop(0.00,'#01010c'); sky.addColorStop(0.25,'#03051a');
+      sky.addColorStop(0.60,'#060a22'); sky.addColorStop(0.85,'#090f28');
+      sky.addColorStop(1.00,'#0c102e');
+    }else{
+      sky.addColorStop(0.00,this._skyStopColor(0,night));
+      sky.addColorStop(0.25,this._skyStopColor(1,night));
+      sky.addColorStop(0.60,this._skyStopColor(2,night));
+      sky.addColorStop(0.85,this._skyStopColor(3,night));
+      sky.addColorStop(1.00,this._skyStopColor(4,night));
+    }
+    ctx.fillStyle=sky; ctx.fillRect(0,0,W,H);
+    this.stars.draw(ctx,score); /* v0.8.5 — bonus stars unlock with score */
+    this.clouds.draw(ctx);
+    this.fog&&this.fog.draw(ctx,1+night*1.6); /* v0.8.5 — fog thickens with score */
+    this._drawMoon(ctx,night); /* v0.8.5 — moon brightens with score */
+    this._drawSkyline(ctx,H);
+    if(withObstacles) for(const obs of this.obstacles) obs.draw(ctx);
+    this._drawGround(ctx,W,H);
+  }
+
+  /* ─── drawMenu ────────────────────────────────────────────── */
+  drawMenu(ctx,W,H){
+    /* Vignette */
+    const vig=ctx.createRadialGradient(W/2,H/2,H*0.15,W/2,H/2,H*0.72);
+    vig.addColorStop(0,'rgba(0,0,0,0)'); vig.addColorStop(1,'rgba(0,0,12,0.70)');
+    ctx.fillStyle=vig; ctx.fillRect(0,0,W,H);
+
+    /* Studio label */
+    ctx.save(); ctx.textAlign='center'; ctx.textBaseline='top';
+    ctx.font=`${Math.max(7,Math.floor(W*0.023))}px 'Courier New',monospace`;
+    ctx.fillStyle='rgba(255,255,255,0.18)';
+    ctx.fillText('SHADOW BAT STUDIO',W/2,Math.floor(H*0.052)); ctx.restore();
+
+    /* Title — v0.8.0: gentle perpetual bob */
+    const tSz=Math.max(24,Math.floor(W*0.118));
+    const bob=Math.sin(this._menuTime*0.022)*Math.max(2,H*0.006);
+    ctx.save(); ctx.textAlign='center'; ctx.textBaseline='top';
+    ctx.font=`bold ${tSz}px 'Courier New',monospace`;
+    ctx.shadowColor='rgba(160,80,255,0.75)'; ctx.shadowBlur=30;
+    ctx.fillStyle='#ffffff';
+    ctx.fillText('SHADOW BAT',W/2,Math.floor(H*0.10)+bob);
+    ctx.shadowBlur=0; ctx.restore();
+
+    /* Subtitle */
+    const sSz=Math.max(8,Math.floor(W*0.036));
+    ctx.save(); ctx.textAlign='center'; ctx.textBaseline='top';
+    ctx.font=`${sSz}px 'Courier New',monospace`; ctx.fillStyle='rgba(255,255,255,0.30)';
+    ctx.fillText('N I G H T   F L I G H T',W/2,Math.floor(H*0.10)+tSz+5+bob); ctx.restore();
+
+    /* Version */
+    const vSz=Math.max(7,Math.floor(W*0.022));
+    ctx.save(); ctx.textAlign='center'; ctx.textBaseline='top';
+    ctx.font=`${vSz}px 'Courier New',monospace`; ctx.fillStyle='rgba(255,255,255,0.14)';
+    ctx.fillText('v0.9.2 — Audio Identity',W/2,Math.floor(H*0.10)+tSz+sSz+12+bob); ctx.restore();
+
+    /* Divider */
+    const divY=Math.floor(H*0.46);
+    ctx.save(); ctx.strokeStyle='rgba(255,255,255,0.10)'; ctx.lineWidth=1;
+    const dp=Math.floor(W*0.14);
+    ctx.beginPath(); ctx.moveTo(dp,divY); ctx.lineTo(W-dp,divY); ctx.stroke(); ctx.restore();
+
+    /* Best score */
+    ctx.save(); ctx.textAlign='center'; ctx.textBaseline='top';
+    ctx.font=`${Math.max(8,Math.floor(W*0.028))}px 'Courier New',monospace`;
+    ctx.fillStyle='rgba(255,255,255,0.26)';
+    ctx.fillText(`BEST  ${this.highScore}`,W/2,divY-Math.max(8,Math.floor(W*0.028))-10); ctx.restore();
+
+    /* Press play hint */
+    ctx.save(); ctx.textAlign='center'; ctx.textBaseline='top';
+    ctx.font=`${Math.max(7,Math.floor(W*0.024))}px 'Courier New',monospace`;
+    ctx.fillStyle='rgba(255,255,255,0.22)';
+    ctx.fillText('Press PLAY to Begin',W/2,divY+10); ctx.restore();
+
+    /* Buttons */
+    this._btns.play.draw(ctx,true);
+    this._btns.settings.draw(ctx);
+    this._btns.highScore.draw(ctx);
+    this._btns.achievements.draw(ctx); /* v0.8.7 */
+
+    /* Bottom hint */
+    ctx.save(); ctx.textAlign='center'; ctx.textBaseline='bottom';
+    ctx.font=`${Math.max(7,Math.floor(W*0.020))}px 'Courier New',monospace`;
+    ctx.fillStyle='rgba(255,255,255,0.11)';
+    ctx.fillText('SPACE · CLICK · TAP  to flap',W/2,H-10); ctx.restore();
+
+    this.achievements.drawPopup(ctx,W); /* v0.8.7 */
+  }
+
+  /* ─── drawCountdown ───────────────────────────────────────── */
+  drawCountdown(ctx,W,H){
+    /* Subtle overlay so countdown pops against background */
+    ctx.fillStyle='rgba(0,0,10,0.28)'; ctx.fillRect(0,0,W,H);
+    this._cd.draw(ctx,W,H);
+  }
+
+  /* ─── drawGame ────────────────────────────────────────────── */
+  drawGame(ctx,W,H){
+    const shk=this._shake.update();
+    ctx.save(); ctx.translate(shk.dx,shk.dy);
+    this.drawBackground(ctx,W,H,true,this.score); /* v0.8.5 — pass score for Dynamic Night */
+    this.player&&this.player.draw(ctx,this.score); /* v0.8.4 — pass score for Bat Aura tier */
+    this._drawBatSparkles(ctx);  /* v0.8.6 — Flight Effects: world-space, follows shake */
+    this._drawImpactSparks(ctx); /* v0.8.6 — Flight Effects: world-space, follows shake */
+    if(this._state===STATE.GAME_OVER&&this._deathOverlayAlpha>0){
+      ctx.fillStyle=`rgba(0,0,10,${(this._deathOverlayAlpha*0.55).toFixed(3)})`;
+      ctx.fillRect(0,0,W,H);
+    }
+    if(this._flashAlpha>0.005){
+      ctx.fillStyle=`rgba(255,255,255,${this._flashAlpha.toFixed(3)})`;
+      ctx.fillRect(0,0,W,H);
+    }
+    ctx.restore();
+    this._drawHUD(ctx,W);
+    /* v0.8.3 — milestone banner only during active play */
+    if(this._state===STATE.PLAYING) this._drawBanner(ctx,W,H);
+    this.achievements.drawPopup(ctx,W); /* v0.8.7 — achievement popup, HUD-space */
+  }
+
+  /* ─── drawGameOver ────────────────────────────────────────── */
+  drawGameOver(ctx,W,H){
+    const panW=Math.floor(W*0.82),panH=Math.floor(H*0.38);
+    const panX=Math.floor((W-panW)/2),panY=Math.floor(H*0.26);
+    ctx.save();
+    ctx.fillStyle='rgba(1,1,14,0.84)';
+    ctx.strokeStyle='rgba(255,255,255,0.11)'; ctx.lineWidth=1;
+    ctx.beginPath(); ctx.rect(panX,panY,panW,panH); ctx.fill(); ctx.stroke();
+    ctx.restore();
+
+    /* GAME OVER */
+    const goSz=Math.max(18,Math.floor(W*0.088));
+    ctx.save(); ctx.textAlign='center'; ctx.textBaseline='top';
+    ctx.font=`bold ${goSz}px 'Courier New',monospace`;
+    ctx.shadowColor='rgba(200,80,80,0.60)'; ctx.shadowBlur=22; ctx.fillStyle='#ffffff';
+    ctx.fillText('GAME OVER',W/2,panY+Math.floor(panH*0.09));
+    ctx.shadowBlur=0; ctx.restore();
+
+    /* Score */
+    const scSz=Math.max(13,Math.floor(W*0.060));
+    ctx.save(); ctx.textAlign='center'; ctx.textBaseline='top';
+    ctx.font=`bold ${scSz}px 'Courier New',monospace`; ctx.fillStyle='#ffffff';
+    ctx.fillText(`SCORE  ${this.score}`,W/2,panY+Math.floor(panH*0.38)); ctx.restore();
+
+    /* High score */
+    ctx.save(); ctx.textAlign='center'; ctx.textBaseline='top';
+    ctx.font=`${Math.max(9,Math.floor(W*0.028))}px 'Courier New',monospace`;
+    ctx.fillStyle='rgba(255,255,255,0.40)';
+    ctx.fillText(`HIGH SCORE  ${this.highScore}`,W/2,panY+Math.floor(panH*0.60)); ctx.restore();
+
+    /* v0.8.2 — best rank in game over panel */
+    ctx.save(); ctx.textAlign='center'; ctx.textBaseline='top';
+    ctx.font=`${Math.max(8,Math.floor(W*0.026))}px 'Courier New',monospace`;
+    ctx.fillStyle='rgba(200,180,255,0.55)';
+    ctx.fillText(`Rank: ${getRank(this.score)}`,W/2,panY+Math.floor(panH*0.78)); ctx.restore();
+
+    this._btns.restart.draw(ctx,true);
+    this._btns.toMenu.draw(ctx);
+  }
+
+  /* ─── drawSettings v0.8.1 — toggles + volume sliders ─────── */
+  drawSettings(ctx,W,H){
+    this._drawSubPanel(ctx,W,H,'⚙  SETTINGS');
+    const lSz=Math.max(9,Math.floor(W*0.026));
+
+    /* ── MUSIC block ─────────────────────────────────────── */
+    ctx.save(); ctx.textAlign='center'; ctx.textBaseline='top';
+    ctx.font=`${lSz}px 'Courier New',monospace`;
+    ctx.fillStyle='rgba(255,255,255,0.38)';
+    ctx.fillText('BACKGROUND MUSIC',W/2,this._btns.music.y-lSz-10);
+    ctx.restore();
+    if(this._btns.music) this._btns.music.label=this.audio.musicOn?'🎵  MUSIC  ON':'🎵  MUSIC  OFF';
+    this._btns.music&&this._btns.music.draw(ctx,this.audio.musicOn);
+    /* music volume slider */
+    if(this._sliders.musicVol){
+      const sl=this._sliders.musicVol;
+      sl.value=this.audio.musicVol; /* keep in sync */
+      ctx.save(); ctx.textAlign='left'; ctx.textBaseline='middle';
+      ctx.font=`${Math.max(7,Math.floor(lSz*0.82))}px 'Courier New',monospace`;
+      ctx.fillStyle='rgba(255,255,255,0.28)';
+      ctx.fillText('VOLUME',sl.x,sl.y+sl.h/2);
+      ctx.restore();
+      sl.draw(ctx);
+    }
+
+    /* ── SFX block ───────────────────────────────────────── */
+    ctx.save(); ctx.textAlign='center'; ctx.textBaseline='top';
+    ctx.font=`${lSz}px 'Courier New',monospace`;
+    ctx.fillStyle='rgba(255,255,255,0.38)';
+    ctx.fillText('SOUND EFFECTS',W/2,this._btns.sound.y-lSz-10);
+    ctx.restore();
+    if(this._btns.sound) this._btns.sound.label=this.audio.soundOn?'🔊  SFX  ON':'🔇  SFX  OFF';
+    this._btns.sound&&this._btns.sound.draw(ctx,this.audio.soundOn);
+    /* sfx volume slider */
+    if(this._sliders.sfxVol){
+      const sl=this._sliders.sfxVol;
+      sl.value=this.audio.sfxVol;
+      ctx.save(); ctx.textAlign='left'; ctx.textBaseline='middle';
+      ctx.font=`${Math.max(7,Math.floor(lSz*0.82))}px 'Courier New',monospace`;
+      ctx.fillStyle='rgba(255,255,255,0.28)';
+      ctx.fillText('VOLUME',sl.x,sl.y+sl.h/2);
+      ctx.restore();
+      sl.draw(ctx);
+    }
+
+    this._btns.back.draw(ctx);
+  }
+
+  /* ─── drawHighScore ───────────────────────────────────────── */
+  drawHighScore(ctx,W,H){
+    this._drawSubPanel(ctx,W,H,'🏆  HIGH SCORE');
+    const nSz=Math.max(30,Math.floor(W*0.148));
+    ctx.save(); ctx.textAlign='center'; ctx.textBaseline='middle';
+    ctx.font=`bold ${nSz}px 'Courier New',monospace`;
+    ctx.shadowColor='rgba(200,180,255,0.70)'; ctx.shadowBlur=28; ctx.fillStyle='#ffffff';
+    ctx.fillText(String(this.highScore),W/2,Math.floor(H*0.50));
+    ctx.shadowBlur=0; ctx.restore();
+    ctx.save(); ctx.textAlign='center'; ctx.textBaseline='top';
+    ctx.font=`${Math.max(8,Math.floor(W*0.025))}px 'Courier New',monospace`;
+    ctx.fillStyle='rgba(255,255,255,0.28)';
+    ctx.fillText('ALL TIME BEST',W/2,Math.floor(H*0.50)+nSz*0.6+6); ctx.restore();
+    /* v0.8.2 — best rank on High Score screen */
+    ctx.save(); ctx.textAlign='center'; ctx.textBaseline='top';
+    ctx.font=`${Math.max(8,Math.floor(W*0.028))}px 'Courier New',monospace`;
+    ctx.fillStyle='rgba(200,180,255,0.65)';
+    ctx.fillText(`Best Rank: ${this.bestRank||getRank(this.highScore)}`,W/2,Math.floor(H*0.50)+nSz*0.6+6+Math.max(8,Math.floor(W*0.025))+10); ctx.restore();
+    this._btns.back.draw(ctx);
+  }
+
+  /* ─── drawAchievements — v0.8.7 ──────────────────────────── */
+  drawAchievements(ctx,W,H){
+    this._drawSubPanel(ctx,W,H,'🎖  ACHIEVEMENTS');
+    const list = this.achievements.getAll();
+    const panW = Math.floor(W*0.86);
+    const panX = Math.floor((W-panW)/2);
+    const panY = Math.floor(H*0.18);
+    const panH = Math.floor(H*0.60);
+    const startY = panY + Math.floor(panH*0.28);
+    const rowH   = Math.floor((panH*0.62) / list.length);
+
+    for(let i=0;i<list.length;i++){
+      const a   = list[i];
+      const ry  = startY + i*rowH;
+      const rx  = panX+14;
+      const rw  = panW-28;
+      const rh  = Math.max(28, rowH-6);
+
+      /* Row background */
+      ctx.save();
+      ctx.fillStyle = a.unlocked ? 'rgba(140,90,220,0.14)' : 'rgba(255,255,255,0.03)';
+      ctx.strokeStyle = a.unlocked ? 'rgba(180,120,255,0.35)' : 'rgba(255,255,255,0.07)';
+      ctx.lineWidth = 1;
+      ctx.beginPath(); ctx.rect(rx, ry, rw, rh); ctx.fill(); ctx.stroke();
+      ctx.restore();
+
+      /* Icon */
+      const iconSz = Math.max(12, Math.floor(rh*0.52));
+      ctx.save();
+      ctx.font = `${iconSz}px serif`;
+      ctx.textAlign = 'left'; ctx.textBaseline = 'middle';
+      ctx.globalAlpha = a.unlocked ? 1 : 0.28;
+      ctx.shadowColor = a.unlocked ? 'rgba(200,170,255,0.70)' : 'none';
+      ctx.shadowBlur  = a.unlocked ? 8 : 0;
+      ctx.fillStyle = 'rgba(255,255,255,0.95)';
+      ctx.fillText(a.icon, rx+8, ry+rh/2);
+      ctx.shadowBlur=0; ctx.restore();
+
+      /* Label */
+      const labelSz = Math.max(8, Math.floor(rh*0.30));
+      ctx.save();
+      ctx.globalAlpha = a.unlocked ? 1 : 0.38;
+      ctx.font = `bold ${labelSz}px 'Courier New',monospace`;
+      ctx.fillStyle = a.unlocked ? '#ffffff' : 'rgba(255,255,255,0.60)';
+      ctx.textAlign = 'left'; ctx.textBaseline = 'top';
+      ctx.shadowColor = a.unlocked ? 'rgba(200,160,255,0.55)' : 'none';
+      ctx.shadowBlur  = a.unlocked ? 7 : 0;
+      ctx.fillText(a.label, rx+iconSz+18, ry+Math.floor(rh*0.14));
+      ctx.shadowBlur=0;
+
+      /* Desc / status */
+      const descSz = Math.max(7, Math.floor(rh*0.24));
+      ctx.font = `${descSz}px 'Courier New',monospace`;
+      ctx.fillStyle = a.unlocked ? 'rgba(200,180,255,0.70)' : 'rgba(255,255,255,0.28)';
+      ctx.globalAlpha = 1;
+      const descText = a.unlocked ? '✓ Unlocked' : `🔒 ${a.desc}`;
+      ctx.fillText(descText, rx+iconSz+18, ry+Math.floor(rh*0.14)+labelSz+3);
+      ctx.restore();
+    }
+
+    this._btns.back.draw(ctx);
+    this.achievements.drawPopup(ctx,W); /* v0.8.7 */
+  }
+
+  /* ─── Sub panel chrome (Settings / High Score) ────────────── */
+  _drawSubPanel(ctx,W,H,title){
+    const vig=ctx.createRadialGradient(W/2,H/2,H*0.15,W/2,H/2,H*0.72);
+    vig.addColorStop(0,'rgba(0,0,0,0)'); vig.addColorStop(1,'rgba(0,0,12,0.72)');
+    ctx.fillStyle=vig; ctx.fillRect(0,0,W,H);
+    const panW=Math.floor(W*0.86),panH=Math.floor(H*0.60);
+    const panX=Math.floor((W-panW)/2),panY=Math.floor(H*0.18);
+    ctx.save(); ctx.fillStyle='rgba(1,1,14,0.80)'; ctx.strokeStyle='rgba(255,255,255,0.09)'; ctx.lineWidth=1;
+    ctx.beginPath(); ctx.rect(panX,panY,panW,panH); ctx.fill(); ctx.stroke(); ctx.restore();
+    const tSz=Math.max(13,Math.floor(W*0.058));
+    ctx.save(); ctx.textAlign='center'; ctx.textBaseline='top';
+    ctx.font=`bold ${tSz}px 'Courier New',monospace`; ctx.fillStyle='rgba(255,255,255,0.80)';
+    ctx.fillText(title,W/2,panY+Math.floor(panH*0.09)); ctx.restore();
+    ctx.save(); ctx.strokeStyle='rgba(255,255,255,0.08)'; ctx.lineWidth=1;
+    const dY=panY+Math.floor(panH*0.22);
+    ctx.beginPath(); ctx.moveTo(panX+16,dY); ctx.lineTo(panX+panW-16,dY); ctx.stroke(); ctx.restore();
+  }
+
+  /* ─── HUD (score + high score during PLAYING / GAME_OVER) ─── */
+  _drawHUD(ctx,W){
+    ctx.save(); ctx.textBaseline='top';
+    const bigSz=Math.max(30,Math.floor(W*0.105));
+    ctx.textAlign='center';
+    ctx.font=`${Math.max(9,Math.floor(W*0.027))}px 'Courier New',monospace`;
+    ctx.fillStyle='rgba(0,0,0,0.50)'; ctx.fillText('SCORE',W/2+1,9);
+    ctx.fillStyle='rgba(255,255,255,0.42)'; ctx.fillText('SCORE',W/2,8);
+    const sc=this._scoreScale;
+    if(sc!==1.0){const pX=W/2,pY=20+bigSz/2;ctx.translate(pX,pY);ctx.scale(sc,sc);ctx.translate(-pX,-pY);}
+    ctx.font=`bold ${bigSz}px 'Courier New',monospace`;
+    ctx.fillStyle='rgba(0,0,0,0.65)'; ctx.fillText(String(this.score),W/2+2,22);
+    ctx.fillStyle='#ffffff'; ctx.shadowColor='rgba(200,200,255,0.60)'; ctx.shadowBlur=14;
+    ctx.fillText(String(this.score),W/2,20); ctx.shadowBlur=0; ctx.restore();
+    ctx.save(); ctx.textBaseline='top';
+    const smSz=Math.max(9,Math.floor(W*0.030));
+    ctx.textAlign='right'; ctx.font=`${smSz}px 'Courier New',monospace`;
+    ctx.fillStyle='rgba(0,0,0,0.45)'; ctx.fillText('HIGH SCORE',W-9,10);
+    ctx.fillStyle='rgba(255,255,255,0.32)'; ctx.fillText('HIGH SCORE',W-10,9);
+    ctx.font=`bold ${smSz+1}px 'Courier New',monospace`;
+    ctx.fillStyle='rgba(0,0,0,0.45)'; ctx.fillText(String(this.highScore),W-9,10+smSz+2);
+    ctx.fillStyle='rgba(255,255,255,0.74)'; ctx.fillText(String(this.highScore),W-10,9+smSz+2);
+    ctx.restore();
+    this._drawSparkles(ctx); /* v0.8.0 */
+    /* v0.8.2 — rank label below score */
+    const rankLabel=getRank(this.score);
+    const rankSz=Math.max(8,Math.floor(W*0.026));
+    ctx.save(); ctx.textAlign='center'; ctx.textBaseline='top';
+    ctx.font=`${rankSz}px 'Courier New',monospace`;
+    ctx.fillStyle='rgba(0,0,0,0.50)'; ctx.fillText(`Rank: ${rankLabel}`,W/2+1,20+bigSz+4);
+    ctx.fillStyle='rgba(200,180,255,0.72)'; ctx.fillText(`Rank: ${rankLabel}`,W/2,19+bigSz+4);
+    ctx.restore();
+  }
+
+  /* ─── Moon ─────────────────────────────────────────────────── */
+  /* v0.8.5 — Dynamic Night: brightness (0..1) scales with score and
+     boosts the halo + slightly lifts body gradient. Default 0 keeps
+     this pixel-identical to v0.8.4 when unused. */
+  _drawMoon(ctx,brightness=0){
+    const mx=this._moonX,my=this._moonY,mr=this._moonR;
+    /* v0.8.0 — slow, soft intensity pulse on the halo only */
+    const pulse=0.5+0.5*Math.sin(this._moonGlowPhase||0);
+    const haloBoost=(1+pulse*0.16)*(1+brightness*0.55);
+    const halo=ctx.createRadialGradient(mx,my,mr*0.6,mx,my,mr*4.2*haloBoost);
+    halo.addColorStop(0,`rgba(210,200,255,${(0.16*haloBoost).toFixed(3)})`);
+    halo.addColorStop(0.4,`rgba(170,150,240,${(0.07*haloBoost).toFixed(3)})`);
+    halo.addColorStop(0.7,'rgba(130,110,200,0.025)'); halo.addColorStop(1,'rgba(0,0,0,0)');
+    ctx.fillStyle=halo; ctx.beginPath(); ctx.arc(mx,my,mr*4.2*haloBoost,0,Math.PI*2); ctx.fill();
+    const mg=ctx.createRadialGradient(mx-mr*0.30,my-mr*0.30,mr*0.05,mx,my,mr);
+    mg.addColorStop(0,'#eeeef6'); mg.addColorStop(0.45,'#c4c4d8'); mg.addColorStop(0.80,'#9898b0'); mg.addColorStop(1,'#606078');
+    ctx.fillStyle=mg; ctx.beginPath(); ctx.arc(mx,my,mr,0,Math.PI*2); ctx.fill();
+    /* v0.8.5 — subtle extra brightness wash on the lit body, very low alpha */
+    if(brightness>0){
+      ctx.fillStyle=`rgba(255,255,255,${(brightness*0.10).toFixed(3)})`;
+      ctx.beginPath(); ctx.arc(mx,my,mr,0,Math.PI*2); ctx.fill();
+    }
+    ctx.fillStyle='rgba(1,1,12,0.44)'; ctx.beginPath(); ctx.arc(mx+mr*0.28,my-mr*0.06,mr*0.82,0,Math.PI*2); ctx.fill();
+    const craters=[{dx:-0.30,dy:0.20,r:0.13},{dx:0.10,dy:0.38,r:0.08},{dx:-0.12,dy:-0.28,r:0.06}];
+    ctx.fillStyle='rgba(0,0,0,0.08)';
+    for(const c of craters){ctx.beginPath();ctx.arc(mx+c.dx*mr,my+c.dy*mr,c.r*mr,0,Math.PI*2);ctx.fill();}
+  }
+
+  _drawSkyline(ctx,H){
+    const gY=H-CFG.groundHeight; ctx.fillStyle='rgba(7,7,18,0.75)';
+    for(const b of this._skyline) ctx.fillRect(b.x,gY-b.h,b.w,b.h);
+  }
+
+  _drawGround(ctx,W,H){
+    const gY=H-CFG.groundHeight;
+    const gg=ctx.createLinearGradient(0,gY,0,H);
+    gg.addColorStop(0,'#0e0820'); gg.addColorStop(0.25,'#090516'); gg.addColorStop(1,'#040210');
+    ctx.fillStyle=gg; ctx.fillRect(0,gY,W,CFG.groundHeight);
+    ctx.fillStyle='rgba(40,20,70,0.80)'; ctx.fillRect(0,gY+14,W,1);
+    ctx.fillStyle='rgba(255,255,255,0.22)'; ctx.fillRect(0,gY,W,1);
+    const ub=ctx.createLinearGradient(0,gY-6,0,gY);
+    ub.addColorStop(0,'rgba(255,255,255,0)'); ub.addColorStop(1,'rgba(255,255,255,0.06)');
+    ctx.fillStyle=ub; ctx.fillRect(0,gY-6,W,6);
+  }
+
+  /* ─── LocalStorage ────────────────────────────────────────── */
+  _loadHigh(){ try{ return parseInt(localStorage.getItem('shadowbat_hi')||'0',10); }catch{ return 0; } }
+  _saveHigh(v){ try{ localStorage.setItem('shadowbat_hi',String(v)); }catch{} }
+  /* v0.8.2 — best rank persistence */
+  _loadBestRank(){ try{ return localStorage.getItem('shadowbat_bestrank')||''; }catch{ return ''; } }
+  _saveBestRank(v){ try{ localStorage.setItem('shadowbat_bestrank',String(v)); }catch{} }
+}
+
+
+/* ═══════════════════════════════════════════════════════════════
+   AUDIO MANAGER 2.0  — v0.8.1 "Real Audio Upgrade"
+   File-based audio. No oscillators. No synthesis.
+   Graceful fallback: if any file fails, game continues.
+
+   Architecture:
+     _music{}   — one HTMLAudioElement per music track
+     _sfx{}     — one HTMLAudioElement per SFX (cloned on play)
+     Crossfade  — driven by requestAnimationFrame tween
+   ═══════════════════════════════════════════════════════════════ */
+class AudioManager {
+  constructor(){
+    /* ── Persisted settings ─────────────────────────────────── */
+    this._musicOn   = this._loadBool('shadowbat_music',   true);
+    this._sfxOn     = this._loadBool('shadowbat_sfx',     true);
+    this._musicVol  = this._loadFloat('shadowbat_musicvol', 0.70);
+    this._sfxVol    = this._loadFloat('shadowbat_sfxvol',   0.90);
+
+    /* ── Track registry ─────────────────────────────────────── */
+    this._music = {};   /* key → HTMLAudioElement */
+    this._sfx   = {};   /* key → HTMLAudioElement (template) */
+
+    /* ── Crossfade state ────────────────────────────────────── */
+    this._currentTrack = null;   /* key of playing music track  */
+    this._xfadeRaf     = null;   /* RAF id during crossfade      */
+
+    /* ── Preload everything ─────────────────────────────────── */
+    this._preloadAll();
+  }
+
+  /* ── Persistence helpers ──────────────────────────────────── */
+  _loadBool(k, def){ try{ const v=localStorage.getItem(k); return v===null?def:v==='true'; }catch{return def;} }
+  _loadFloat(k, def){ try{ const v=parseFloat(localStorage.getItem(k)); return isNaN(v)?def:Math.min(1,Math.max(0,v)); }catch{return def;} }
+  _save(k,v){ try{ localStorage.setItem(k,String(v)); }catch{} }
+
+  /* ── Preload ──────────────────────────────────────────────── */
+  _preloadAll(){
+    const musicTracks = { menu:'assets/music/menu.mp3', gameplay:'assets/music/gameplay.mp3', gameover:'assets/music/gameover.mp3' };
+    const sfxTracks   = { click:'assets/sfx/click.mp3', jump:'assets/sfx/jump.mp3', score:'assets/sfx/score.mp3', crash:'assets/sfx/crash.mp3', countdown:'assets/sfx/countdown.mp3', go:'assets/sfx/go.mp3' };
+
+    for(const [key,src] of Object.entries(musicTracks)){
+      const el=new Audio();
+      el.loop=true; el.preload='auto'; el.volume=0;
+      el.onerror=()=>console.warn(`[ShadowBat] Music not found: ${src}`);
+      el.src=src;
+      this._music[key]=el;
+    }
+    for(const [key,src] of Object.entries(sfxTracks)){
+      const el=new Audio();
+      el.preload='auto'; el.volume=this._sfxVol;
+      el.onerror=()=>console.warn(`[ShadowBat] SFX not found: ${src}`);
+      el.src=src;
+      this._sfx[key]=el;
+    }
+  }
+
+  /* ── Public getters ───────────────────────────────────────── */
+  get musicOn()  { return this._musicOn;  }
+  get sfxOn()    { return this._sfxOn;    }
+  get musicVol() { return this._musicVol; }
+  get sfxVol()   { return this._sfxVol;   }
+  /* Legacy compat — older code checks .soundOn */
+  get soundOn()  { return this._sfxOn;    }
+
+  /* ── Toggles ──────────────────────────────────────────────── */
+  toggleMusic(){
+    this._musicOn=!this._musicOn;
+    this._save('shadowbat_music',this._musicOn);
+    if(!this._musicOn) this._stopCurrentMusic(400);
+    else if(this._currentTrack) this._fadeIn(this._music[this._currentTrack],400);
+  }
+  toggleSound(){  /* legacy name used by Game code */
+    this._sfxOn=!this._sfxOn;
+    this._save('shadowbat_sfx',this._sfxOn);
+  }
+  toggleSFX(){ this.toggleSound(); }
+
+  /* ── Volume setters ───────────────────────────────────────── */
+  setMusicVolume(v){
+    this._musicVol=Math.min(1,Math.max(0,v));
+    this._save('shadowbat_musicvol',this._musicVol);
+    /* Apply immediately to current track */
+    if(this._currentTrack){ const el=this._music[this._currentTrack]; if(el&&!el.paused) el.volume=this._musicOn?this._musicVol:0; }
+  }
+  setSFXVolume(v){
+    this._sfxVol=Math.min(1,Math.max(0,v));
+    this._save('shadowbat_sfxvol',this._sfxVol);
+  }
+
+  /* ── Music playback ───────────────────────────────────────── */
+  playMusic(key, fadeMs=1000){
+    if(this._currentTrack===key && this._music[key] && !this._music[key].paused) return;
+    if(this._currentTrack && this._currentTrack!==key) this._crossFade(this._currentTrack, key, fadeMs);
+    else this._startTrack(key, fadeMs);
+  }
+
+  stopMusic(fadeMs=1000){ this._stopCurrentMusic(fadeMs); }
+
+  crossFade(fromKey, toKey, ms=1000){ this._crossFade(fromKey, toKey, ms); }
+
+  _startTrack(key, fadeMs=1000){
+    const el=this._music[key]; if(!el) return;
+    this._currentTrack=key;
+    if(!this._musicOn){ el.volume=0; try{ el.currentTime=0; el.play().catch(()=>{}); }catch{} return; }
+    el.volume=0;
+    try{ el.currentTime=0; el.play().catch(()=>{}); }catch{}
+    this._fadeIn(el, fadeMs);
+  }
+
+  _crossFade(fromKey, toKey, ms=1000){
+    if(this._xfadeRaf){ cancelAnimationFrame(this._xfadeRaf); this._xfadeRaf=null; }
+    const fromEl=this._music[fromKey];
+    const toEl  =this._music[toKey];
+    this._currentTrack=toKey;
+
+    /* Start target at 0, begin playing */
+    if(toEl){ toEl.volume=0; try{ toEl.currentTime=0; toEl.play().catch(()=>{}); }catch{} }
+
+    const start=performance.now();
+    const startFromVol=fromEl?fromEl.volume:0;
+    const targetVol=this._musicOn?this._musicVol:0;
+
+    const tick=()=>{
+      const t=Math.min(1,(performance.now()-start)/ms);
+      const ease=t<0.5?2*t*t:1-Math.pow(-2*t+2,2)/2; /* easeInOutQuad */
+      if(fromEl&&!fromEl.paused) fromEl.volume=Math.max(0,startFromVol*(1-ease));
+      if(toEl)   toEl.volume=Math.min(targetVol, targetVol*ease);
+      if(t<1){ this._xfadeRaf=requestAnimationFrame(tick); }
+      else{
+        if(fromEl){ fromEl.volume=0; try{ fromEl.pause(); fromEl.currentTime=0; }catch{} }
+        if(toEl)   toEl.volume=targetVol;
+        this._xfadeRaf=null;
+      }
+    };
+    this._xfadeRaf=requestAnimationFrame(tick);
+  }
+
+  _stopCurrentMusic(fadeMs=1000){
+    if(!this._currentTrack) return;
+    const el=this._music[this._currentTrack];
+    if(!el||el.paused){ this._currentTrack=null; return; }
+    this._fadeOut(el, fadeMs, ()=>{ try{ el.pause(); el.currentTime=0; }catch{} this._currentTrack=null; });
+  }
+
+  _fadeIn(el, ms=1000){
+    if(!el) return;
+    const target=this._musicOn?this._musicVol:0;
+    const start=performance.now(), from=el.volume;
+    const raf=()=>{
+      const t=Math.min(1,(performance.now()-start)/ms);
+      el.volume=from+(target-from)*t;
+      if(t<1) requestAnimationFrame(raf); else el.volume=target;
+    };
+    requestAnimationFrame(raf);
+  }
+
+  _fadeOut(el, ms=1000, cb){
+    if(!el) return;
+    const start=performance.now(), from=el.volume;
+    const raf=()=>{
+      const t=Math.min(1,(performance.now()-start)/ms);
+      el.volume=Math.max(0,from*(1-t));
+      if(t<1) requestAnimationFrame(raf); else { el.volume=0; cb&&cb(); }
+    };
+    requestAnimationFrame(raf);
+  }
+
+  /* ── SFX ──────────────────────────────────────────────────── */
+  playSFX(key){
+    if(!this._sfxOn) return;
+    const tmpl=this._sfx[key]; if(!tmpl) return;
+    /* Clone so overlapping calls don't cut each other */
+    try{
+      const clone=tmpl.cloneNode();
+      clone.volume=this._sfxVol;
+      clone.play().catch(()=>{});
+      /* Auto-GC after playback */
+      clone.addEventListener('ended',()=>{ clone.src=''; },{ once:true });
+    }catch(e){ console.warn('[ShadowBat] SFX play error:',e); }
+  }
+
+  /* Legacy API — game code calls these directly */
+  playClick()    { this.playSFX('click');     }
+  playJump()     { this.playSFX('jump');      }
+  playScore()    { this.playSFX('score');     }
+  playCrash()    { this.playSFX('crash');     }
+  playCountdown(){ this.playSFX('countdown'); }
+  playGo()       { this.playSFX('go');        }
+
+  /* Legacy — startMusic/stopMusic used by old Game code */
+  startMusic(){  if(this._currentTrack) this.playMusic(this._currentTrack); }
+
+  /* ── v0.9.2 Shadow Bat Audio Identity ────────────────────────
+     All new audio generated via Web Audio API (no external files).
+     Slot cleanly into the existing AudioManager without touching
+     any existing method. Safe no-op if Web Audio is unavailable.
+     ──────────────────────────────────────────────────────────── */
+
+  /* Lazy-init shared AudioContext — created once on first call    */
+  _getAC(){
+    if(this._ac) return this._ac;
+    try{ this._ac=new(window.AudioContext||window.webkitAudioContext)(); }catch(e){ this._ac=null; }
+    return this._ac;
+  }
+
+  /* ── Synth SFX dispatcher ─────────────────────────────────── */
+  /* key: 'whoosh' | 'sparkle' | 'bell' | 'achievement' | 'gameover_boom' | 'rankup' | 'newbest' */
+  playSynthSFX(key){
+    if(!this._sfxOn) return;
+    const ac=this._getAC(); if(!ac) return;
+    /* Resume context if suspended (autoplay policy) */
+    if(ac.state==='suspended') ac.resume().catch(()=>{});
+    const vol=this._sfxVol;
+    try{
+      switch(key){
+        case 'whoosh':        this._synthWhoosh(ac,vol);       break;
+        case 'sparkle':       this._synthSparkle(ac,vol);      break;
+        case 'bell':          this._synthBell(ac,vol,880,0.18);break;
+        case 'achievement':   this._synthAchievement(ac,vol);  break;
+        case 'gameover_boom': this._synthGameoverBoom(ac,vol); break;
+        case 'rankup':        this._synthRankUp(ac,vol);       break;
+        case 'newbest':       this._synthNewBest(ac,vol);      break;
+        default: break;
+      }
+    }catch(e){ /* silently ignore synthesis errors */ }
+  }
+
+  /* ── Ambience engine ──────────────────────────────────────── */
+  /* mode: 'menu' | 'gameplay' | null (stop)                      */
+  setAmbience(mode){
+    if(this._ambiMode===mode) return;
+    this._ambiMode=mode;
+    this._stopAllAmbience();
+    if(!mode) return;
+    const ac=this._getAC(); if(!ac) return;
+    if(ac.state==='suspended') ac.resume().catch(()=>{});
+    if(mode==='menu')     this._startMenuAmbience(ac);
+    if(mode==='gameplay') this._startGameplayAmbience(ac);
+  }
+
+  _stopAllAmbience(){
+    if(this._ambiNodes){
+      for(const n of this._ambiNodes){ try{ n.stop(); }catch(e){} }
+    }
+    this._ambiNodes=[];
+    if(this._ambiOwlTimer){ clearTimeout(this._ambiOwlTimer); this._ambiOwlTimer=null; }
+    if(this._ambiBatTimer){ clearTimeout(this._ambiBatTimer); this._ambiBatTimer=null; }
+  }
+
+  /* Ambience master volume = sfxVol * 0.17 (≈15-20% of SFX, never loud) */
+  _ambiVol(){ return Math.min(1,this._sfxVol*0.17); }
+
+  /* ── Wind noise (shared by both modes) ───────────────────── */
+  _makeWind(ac, vol, loFreq=200, hiFreq=900, durationSec=9999){
+    const buf=ac.createBuffer(1,ac.sampleRate*2,ac.sampleRate);
+    const d=buf.getChannelData(0);
+    for(let i=0;i<d.length;i++) d[i]=(Math.random()*2-1);
+    const src=ac.createBufferSource(); src.buffer=buf; src.loop=true;
+    const lo=ac.createBiquadFilter(); lo.type='lowpass';  lo.frequency.value=hiFreq;
+    const hi=ac.createBiquadFilter(); hi.type='highpass'; hi.frequency.value=loFreq;
+    const gain=ac.createGain(); gain.gain.value=vol;
+    src.connect(lo); lo.connect(hi); hi.connect(gain); gain.connect(ac.destination);
+    src.start();
+    return src; /* caller pushes to _ambiNodes */
+  }
+
+  /* ── Menu ambience: soft wind ─────────────────────────────── */
+  _startMenuAmbience(ac){
+    if(!this._ambiNodes) this._ambiNodes=[];
+    const wind=this._makeWind(ac,this._ambiVol()*0.55,180,700);
+    this._ambiNodes.push(wind);
+  }
+
+  /* ── Gameplay ambience: wind + cricket tone + random owl/bat ─ */
+  _startGameplayAmbience(ac){
+    if(!this._ambiNodes) this._ambiNodes=[];
+    /* Wind layer */
+    const wind=this._makeWind(ac,this._ambiVol()*0.45,220,800);
+    this._ambiNodes.push(wind);
+    /* Cricket — two slightly detuned sine oscillators */
+    const makeOsc=(freq,vol)=>{
+      const osc=ac.createOscillator(); osc.type='sine'; osc.frequency.value=freq;
+      const g=ac.createGain(); g.gain.value=vol;
+      osc.connect(g); g.connect(ac.destination); osc.start();
+      return osc;
+    };
+    const cr1=makeOsc(3800,this._ambiVol()*0.018);
+    const cr2=makeOsc(3950,this._ambiVol()*0.014);
+    this._ambiNodes.push(cr1,cr2);
+    /* Owl hoot (random every 8-18s) */
+    const schedOwl=()=>{
+      if(this._ambiMode!=='gameplay') return;
+      this._ambiOwlTimer=setTimeout(()=>{
+        if(this._ambiMode==='gameplay') { try{ this._synthOwl(ac,this._ambiVol()*0.55); }catch(e){} schedOwl(); }
+      }, 8000+Math.random()*10000);
+    };
+    schedOwl();
+    /* Bat flutter (random every 12-25s) */
+    const schedBat=()=>{
+      if(this._ambiMode!=='gameplay') return;
+      this._ambiBatTimer=setTimeout(()=>{
+        if(this._ambiMode==='gameplay') { try{ this._synthBatFlutter(ac,this._ambiVol()*0.40); }catch(e){} schedBat(); }
+      }, 12000+Math.random()*13000);
+    };
+    schedBat();
+  }
+
+  /* ── Individual synth generators ─────────────────────────── */
+
+  /* Soft whoosh — play button / GO */
+  _synthWhoosh(ac,vol){
+    const dur=0.22;
+    const buf=ac.createBuffer(1,Math.ceil(ac.sampleRate*dur),ac.sampleRate);
+    const d=buf.getChannelData(0);
+    for(let i=0;i<d.length;i++) d[i]=(Math.random()*2-1)*Math.pow(1-i/d.length,1.5)*0.6;
+    const src=ac.createBufferSource(); src.buffer=buf;
+    const filt=ac.createBiquadFilter(); filt.type='bandpass'; filt.frequency.value=1200; filt.Q.value=0.8;
+    const gain=ac.createGain(); gain.gain.setValueAtTime(vol*0.55,ac.currentTime);
+    gain.gain.linearRampToValueAtTime(0,ac.currentTime+dur);
+    src.connect(filt); filt.connect(gain); gain.connect(ac.destination);
+    src.start(); src.stop(ac.currentTime+dur+0.05);
+  }
+
+  /* Magic sparkle — milestone banner */
+  _synthSparkle(ac,vol){
+    const freqs=[1760,2093,2637,3136];
+    freqs.forEach((f,i)=>{
+      const t=ac.currentTime+i*0.045;
+      const osc=ac.createOscillator(); osc.type='sine'; osc.frequency.value=f;
+      const g=ac.createGain();
+      g.gain.setValueAtTime(0,t);
+      g.gain.linearRampToValueAtTime(vol*0.28,t+0.02);
+      g.gain.exponentialRampToValueAtTime(0.001,t+0.18);
+      osc.connect(g); g.connect(ac.destination);
+      osc.start(t); osc.stop(t+0.20);
+    });
+  }
+
+  /* Single bell tone */
+  _synthBell(ac,vol,freq,sustain){
+    const osc=ac.createOscillator(); osc.type='sine'; osc.frequency.value=freq;
+    const g=ac.createGain();
+    g.gain.setValueAtTime(vol*0.5,ac.currentTime);
+    g.gain.exponentialRampToValueAtTime(0.001,ac.currentTime+sustain);
+    osc.connect(g); g.connect(ac.destination);
+    osc.start(); osc.stop(ac.currentTime+sustain+0.05);
+  }
+
+  /* Achievement: crystal bell chord + shimmer */
+  _synthAchievement(ac,vol){
+    /* Bell chord: tonic + major third + fifth */
+    [[880,0],[1108,0.06],[1320,0.12]].forEach(([f,delay])=>{
+      const t=ac.currentTime+delay;
+      const osc=ac.createOscillator(); osc.type='sine'; osc.frequency.value=f;
+      const g=ac.createGain();
+      g.gain.setValueAtTime(vol*0.38,t);
+      g.gain.exponentialRampToValueAtTime(0.001,t+0.60);
+      osc.connect(g); g.connect(ac.destination);
+      osc.start(t); osc.stop(t+0.65);
+    });
+    /* Shimmer — high sparkle burst */
+    setTimeout(()=>{ try{ this._synthSparkle(ac,vol*0.6); }catch(e){} },80);
+  }
+
+  /* Game Over: low boom + echo tail + wind fade */
+  _synthGameoverBoom(ac,vol){
+    /* Sub boom */
+    const osc=ac.createOscillator(); osc.type='sine';
+    osc.frequency.setValueAtTime(120,ac.currentTime);
+    osc.frequency.exponentialRampToValueAtTime(30,ac.currentTime+0.55);
+    const g=ac.createGain();
+    g.gain.setValueAtTime(vol*0.70,ac.currentTime);
+    g.gain.exponentialRampToValueAtTime(0.001,ac.currentTime+0.70);
+    osc.connect(g); g.connect(ac.destination);
+    osc.start(); osc.stop(ac.currentTime+0.75);
+    /* Echo tail — noise burst decaying */
+    const dur=1.2;
+    const buf=ac.createBuffer(1,Math.ceil(ac.sampleRate*dur),ac.sampleRate);
+    const d=buf.getChannelData(0);
+    for(let i=0;i<d.length;i++) d[i]=(Math.random()*2-1)*Math.pow(1-i/d.length,2)*0.3;
+    const src=ac.createBufferSource(); src.buffer=buf;
+    const filt=ac.createBiquadFilter(); filt.type='lowpass'; filt.frequency.value=400;
+    const eg=ac.createGain(); eg.gain.setValueAtTime(vol*0.35,ac.currentTime+0.1);
+    eg.gain.linearRampToValueAtTime(0,ac.currentTime+dur);
+    src.connect(filt); filt.connect(eg); eg.connect(ac.destination);
+    src.start(ac.currentTime+0.08); src.stop(ac.currentTime+dur+0.05);
+  }
+
+  /* Rank Up: bell + soft choir swell */
+  _synthRankUp(ac,vol){
+    /* Rising two-tone bell */
+    [[660,0],[880,0.15],[1100,0.30]].forEach(([f,delay])=>{
+      const t=ac.currentTime+delay;
+      const osc=ac.createOscillator(); osc.type='sine'; osc.frequency.value=f;
+      const g=ac.createGain();
+      g.gain.setValueAtTime(vol*0.30,t);
+      g.gain.exponentialRampToValueAtTime(0.001,t+0.50);
+      osc.connect(g); g.connect(ac.destination);
+      osc.start(t); osc.stop(t+0.55);
+    });
+    /* Choir swell — sawtooth through lowpass */
+    const choir=ac.createOscillator(); choir.type='sawtooth'; choir.frequency.value=220;
+    const lp=ac.createBiquadFilter(); lp.type='lowpass'; lp.frequency.value=600;
+    const cg=ac.createGain();
+    cg.gain.setValueAtTime(0,ac.currentTime+0.10);
+    cg.gain.linearRampToValueAtTime(vol*0.10,ac.currentTime+0.35);
+    cg.gain.linearRampToValueAtTime(0,ac.currentTime+0.70);
+    choir.connect(lp); lp.connect(cg); cg.connect(ac.destination);
+    choir.start(ac.currentTime+0.10); choir.stop(ac.currentTime+0.72);
+  }
+
+  /* New Best Score: warm bell + choir */
+  _synthNewBest(ac,vol){
+    /* Warm bell — slightly lower, rounder */
+    [[528,0],[660,0.10],[792,0.22]].forEach(([f,delay])=>{
+      const t=ac.currentTime+delay;
+      const osc=ac.createOscillator(); osc.type='sine'; osc.frequency.value=f;
+      const g=ac.createGain();
+      g.gain.setValueAtTime(vol*0.36,t);
+      g.gain.exponentialRampToValueAtTime(0.001,t+0.65);
+      osc.connect(g); g.connect(ac.destination);
+      osc.start(t); osc.stop(t+0.70);
+    });
+    /* Soft choir */
+    const choir=ac.createOscillator(); choir.type='sawtooth'; choir.frequency.value=264;
+    const lp=ac.createBiquadFilter(); lp.type='lowpass'; lp.frequency.value=520;
+    const cg=ac.createGain();
+    cg.gain.setValueAtTime(0,ac.currentTime+0.15);
+    cg.gain.linearRampToValueAtTime(vol*0.09,ac.currentTime+0.40);
+    cg.gain.linearRampToValueAtTime(0,ac.currentTime+0.80);
+    choir.connect(lp); lp.connect(cg); cg.connect(ac.destination);
+    choir.start(ac.currentTime+0.15); choir.stop(ac.currentTime+0.82);
+  }
+
+  /* Distant owl hoot */
+  _synthOwl(ac,vol){
+    const osc=ac.createOscillator(); osc.type='sine';
+    osc.frequency.setValueAtTime(320,ac.currentTime);
+    osc.frequency.linearRampToValueAtTime(290,ac.currentTime+0.18);
+    osc.frequency.linearRampToValueAtTime(305,ac.currentTime+0.30);
+    const g=ac.createGain();
+    g.gain.setValueAtTime(0,ac.currentTime);
+    g.gain.linearRampToValueAtTime(vol,ac.currentTime+0.08);
+    g.gain.linearRampToValueAtTime(vol*0.6,ac.currentTime+0.20);
+    g.gain.linearRampToValueAtTime(0,ac.currentTime+0.38);
+    osc.connect(g); g.connect(ac.destination);
+    osc.start(); osc.stop(ac.currentTime+0.40);
+  }
+
+  /* Distant bat flutter — brief tremolo noise burst */
+  _synthBatFlutter(ac,vol){
+    const dur=0.30;
+    const buf=ac.createBuffer(1,Math.ceil(ac.sampleRate*dur),ac.sampleRate);
+    const d=buf.getChannelData(0);
+    const rate=28; /* flutter freq in Hz */
+    for(let i=0;i<d.length;i++){
+      const t=i/ac.sampleRate;
+      d[i]=(Math.random()*2-1)*0.5*Math.abs(Math.sin(Math.PI*rate*t))*Math.pow(1-t/dur,1.2);
+    }
+    const src=ac.createBufferSource(); src.buffer=buf;
+    const filt=ac.createBiquadFilter(); filt.type='bandpass'; filt.frequency.value=2200; filt.Q.value=1.2;
+    const g=ac.createGain(); g.gain.value=vol;
+    src.connect(filt); filt.connect(g); g.connect(ac.destination);
+    src.start(); src.stop(ac.currentTime+dur+0.05);
+  }
+
+  /* Legacy stubs (kept for compat) */
+  startAmbient(){ /* no-op — use setAmbience() */ }
+  stopAmbient(ms){ /* no-op — use setAmbience(null) */ }
+}
+
+/* ═══════════════════════════════════════════════════════════════
+   SPLASH SCREEN  — v0.8.1
+   Shown once on DOMContentLoaded, before MENU.
+   2-second display: fade-in 0.6s → hold 0.8s → fade-out 0.6s
+   ═══════════════════════════════════════════════════════════════ */
+class SplashScreen {
+  constructor(canvas, ctx, onDone){
+    this._canvas=canvas; this._ctx=ctx; this._onDone=onDone;
+    this._alpha=0; this._phase='in'; /* in | hold | out */
+    this._t=0;
+    this._batPh=0; /* wing animation phase */
+    /* Durations in frames @ 60fps */
+    this._inFrames  = 36;  /* 0.6s */
+    this._holdFrames = 72;  /* 1.2s */
+    this._outFrames  = 36;  /* 0.6s */
+  }
+
+  update(){
+    this._t++;
+    this._batPh+=0.06;
+    switch(this._phase){
+      case 'in':
+        this._alpha=Math.min(1,this._t/this._inFrames);
+        if(this._t>=this._inFrames){ this._phase='hold'; this._t=0; }
+        break;
+      case 'hold':
+        this._alpha=1;
+        if(this._t>=this._holdFrames){ this._phase='out'; this._t=0; }
+        break;
+      case 'out':
+        this._alpha=Math.max(0,1-this._t/this._outFrames);
+        if(this._t>=this._outFrames){ this._onDone&&this._onDone(); }
+        break;
+    }
+  }
+
+  draw(){
+    const ctx=this._ctx, W=this._canvas.width, H=this._canvas.height;
+    /* Background */
+    ctx.fillStyle='#01010c'; ctx.fillRect(0,0,W,H);
+    ctx.save(); ctx.globalAlpha=this._alpha;
+
+    /* Soft radial glow behind content */
+    const glowPulse=0.75+0.25*Math.sin(this._batPh*0.5);
+    const glow=ctx.createRadialGradient(W/2,H/2,0,W/2,H/2,H*0.38);
+    glow.addColorStop(0,`rgba(100,50,200,${0.22*glowPulse})`);
+    glow.addColorStop(1,'rgba(0,0,0,0)');
+    ctx.fillStyle=glow; ctx.fillRect(0,0,W,H);
+
+    const cx=W/2, cy=H/2;
+
+    /* 🦇 text emoji */
+    const batSz=Math.max(36,Math.floor(W*0.15));
+    ctx.font=`${batSz}px serif`;
+    ctx.textAlign='center'; ctx.textBaseline='middle';
+    ctx.shadowColor=`rgba(180,120,255,${0.9*glowPulse})`; ctx.shadowBlur=28;
+    ctx.fillText('🦇', cx, cy-Math.floor(H*0.16));
+    ctx.shadowBlur=0;
+
+    /* SHADOW BAT STUDIO */
+    const stSz=Math.max(10,Math.floor(W*0.044));
+    ctx.font=`bold ${stSz}px 'Courier New',monospace`;
+    ctx.fillStyle='rgba(200,180,255,0.90)';
+    ctx.shadowColor='rgba(160,100,255,0.60)'; ctx.shadowBlur=16;
+    ctx.fillText('SHADOW BAT STUDIO', cx, cy-Math.floor(H*0.05));
+    ctx.shadowBlur=0;
+
+    /* Presents */
+    const prSz=Math.max(8,Math.floor(W*0.030));
+    ctx.font=`${prSz}px 'Courier New',monospace`;
+    ctx.fillStyle='rgba(255,255,255,0.40)';
+    ctx.fillText('presents', cx, cy+Math.floor(H*0.025));
+
+    /* Shadow Bat: Night Flight */
+    const titleSz=Math.max(18,Math.floor(W*0.090));
+    ctx.font=`bold ${titleSz}px 'Courier New',monospace`;
+    ctx.fillStyle='#ffffff';
+    ctx.shadowColor='rgba(160,80,255,0.80)'; ctx.shadowBlur=32;
+    ctx.fillText('SHADOW BAT', cx, cy+Math.floor(H*0.10));
+    ctx.shadowBlur=0;
+    const subSz=Math.max(8,Math.floor(W*0.030));
+    ctx.font=`${subSz}px 'Courier New',monospace`;
+    ctx.fillStyle='rgba(255,255,255,0.38)';
+    ctx.fillText('N I G H T   F L I G H T', cx, cy+Math.floor(H*0.10)+titleSz+4);
+
+    /* Version */
+    const vSz=Math.max(7,Math.floor(W*0.022));
+    ctx.font=`${vSz}px 'Courier New',monospace`;
+    ctx.fillStyle='rgba(255,255,255,0.18)';
+    ctx.fillText('v0.9.2 — Audio Identity', cx, cy+Math.floor(H*0.28));
+
+    ctx.restore();
+  }
+
+  get done(){ return this._phase==='out' && this._alpha<=0; }
+}
+
+/* ═══════════════════════════════════════════════════════════════
+   CANVAS SLIDER  — v0.8.1 (used in Settings for volume)
+   A draggable horizontal slider drawn on canvas.
+   ═══════════════════════════════════════════════════════════════ */
+class CanvasSlider {
+  constructor(x,y,w,h,value=0.70){
+    this.x=x; this.y=y; this.w=w; this.h=h;
+    this.value=Math.min(1,Math.max(0,value));
+    this.hovered=false; this.dragging=false;
+  }
+  hits(mx,my){ return mx>=this.x&&mx<=this.x+this.w&&my>=this.y-this.h&&my<=this.y+this.h*2; }
+  hitKnob(mx,my){
+    const kx=this.x+this.value*this.w, ky=this.y+this.h/2, kr=this.h*0.95;
+    return Math.hypot(mx-kx,my-ky)<=kr+6;
+  }
+  setFromX(mx){ this.value=Math.min(1,Math.max(0,(mx-this.x)/this.w)); }
+  draw(ctx){
+    const {x,y,w,h}=this;
+    const ky=y+h/2;
+    /* Track background */
+    ctx.save();
+    ctx.fillStyle='rgba(255,255,255,0.08)';
+    this._rrect(ctx,x,ky-h*0.18,w,h*0.36,h*0.18); ctx.fill();
+    /* Filled portion */
+    const filled=this.value*w;
+    if(filled>h*0.18){
+      ctx.fillStyle=this.hovered?'rgba(180,120,255,0.80)':'rgba(140,90,220,0.65)';
+      this._rrect(ctx,x,ky-h*0.18,filled,h*0.36,h*0.18); ctx.fill();
+    }
+    /* Knob */
+    const kx=x+this.value*w, kr=h*0.80;
+    ctx.beginPath(); ctx.arc(kx,ky,kr,0,Math.PI*2);
+    ctx.fillStyle=this.hovered?'#ffffff':'rgba(255,255,255,0.88)';
+    if(this.hovered){ ctx.shadowColor='rgba(180,120,255,0.70)'; ctx.shadowBlur=14; }
+    ctx.fill(); ctx.shadowBlur=0;
+    /* Percent label */
+    const pct=Math.round(this.value*100);
+    ctx.font=`${Math.max(8,Math.floor(h*0.70))}px 'Courier New',monospace`;
+    ctx.textAlign='right'; ctx.textBaseline='middle';
+    ctx.fillStyle='rgba(255,255,255,0.55)';
+    ctx.fillText(`${pct}%`,x+w+38,ky);
+    ctx.restore();
+  }
+  _rrect(ctx,x,y,w,h,r){ ctx.beginPath(); ctx.moveTo(x+r,y); ctx.lineTo(x+w-r,y); ctx.arcTo(x+w,y,x+w,y+h,r); ctx.lineTo(x+w,y+h-r); ctx.arcTo(x+w,y+h,x,y+h,r); ctx.lineTo(x+r,y+h); ctx.arcTo(x,y+h,x,y,r); ctx.lineTo(x,y+r); ctx.arcTo(x,y,x+w,y,r); ctx.closePath(); }
+}
+
+/* ═══════════════════════════════════════════════════════════════
+   BOOTSTRAP  — v0.8.1
+   ═══════════════════════════════════════════════════════════════ */
+window.addEventListener('DOMContentLoaded',()=>{
+  const canvas=document.getElementById('gameCanvas');
+  const fadeEl=document.getElementById('fadeOverlay');
+  canvas.addEventListener('contextmenu',e=>e.preventDefault());
+  new Game(canvas,fadeEl);
+});
+
+</script>
+</body>
+</html>
